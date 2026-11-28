@@ -182,6 +182,19 @@ ORDER BY c.priority,c.document_id,c.first_index,source.chunk_index,source.id
 """)
 
 
+_PARENTHESIZED_ALIAS = re.compile(r"\(([A-Z][A-Z0-9]{1,8})\)")
+
+
+def _matches_alias_heading(label: str, aliases: dict[str, set[str]]) -> bool:
+    for alias in aliases.keys() & _normalized_terms(label):
+        expansion, parenthesis, _ = label.partition(f"({alias})")
+        # A bare abbreviation can continue a section. An explicitly expanded
+        # abbreviation must agree with the expansion observed in that section.
+        if not parenthesis or not expansion.strip() or expansion.strip() in aliases[alias]:
+            return True
+    return False
+
+
 def _explanation_rows(rows: Sequence[Any], subject: str) -> list[dict]:
     """Keep a contiguous run of pages with subject evidence in their headings."""
     pages: dict[int, list[dict]] = {}
@@ -189,7 +202,7 @@ def _explanation_rows(rows: Sequence[Any], subject: str) -> list[dict]:
         item = dict(row._mapping) if hasattr(row, "_mapping") else dict(row)
         pages.setdefault(item["page"], []).append(item)
     subject_pattern = re.compile(rf"(?<!\w){re.escape(subject)}(?!\w)")
-    aliases: set[str] = set()
+    aliases: dict[str, set[str]] = {}
     recovered: list[dict] = []
     section_roots: set[str] = {subject}
     for items in pages.values():
@@ -201,7 +214,7 @@ def _explanation_rows(rows: Sequence[Any], subject: str) -> list[dict]:
                   if 1 <= len(line.split()) <= 24 and not line.startswith(("[date]", "module "))]
         # Matching paths preserve continuity on text-only continuation pages.
         # A shared word (e.g. solar) cannot establish a new root (e.g. panel maintenance).
-        matching = [label for label in labels if (subject_pattern.search(label) or aliases & _normalized_terms(label))
+        matching = [label for label in labels if (subject_pattern.search(label) or _matches_alias_heading(label, aliases))
                     and not re.search(r"[,;]|\b(?:and|or|versus|compared to|unlike)\b", label)]
         path_match = any(
             _heading_subject(label) in section_roots
@@ -229,7 +242,10 @@ def _explanation_rows(rows: Sequence[Any], subject: str) -> list[dict]:
             if item["element_type"] == "heading" and (
                 title in section_roots or any(_heading_subject(label) in section_roots for label in path)
             ):
-                aliases.update(alias.casefold() for alias in re.findall(r"\(([A-Z][A-Z0-9]{1,8})\)", body))
+                for match in _PARENTHESIZED_ALIAS.finditer(body):
+                    expansion = _heading_subject(body[:match.start()])
+                    if expansion:
+                        aliases.setdefault(match[1].casefold(), set()).add(expansion)
     return recovered
 
 

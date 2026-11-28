@@ -5,12 +5,14 @@ from uuid import uuid4
 
 import pytest
 from PIL import Image, ImageDraw
+from sqlalchemy.exc import DBAPIError
 
 from auth.routes import create_access_token
 from chat.rag import SourceChunk
 from config import get_settings
 from documents.models import DocumentPageExtraction
 from generation import service as generation_service
+from generation import visual_quantities
 from orchestration import service as orchestration_service
 from tests.fixtures.graph_data import create_document_with_chunks
 
@@ -190,6 +192,85 @@ async def test_image_quantity_rejects_far_right_value_when_header_is_missing(vis
     right_aligned = await ask("How many spring washers are shown in the image?", source)
     assert not right_aligned["abstained"]
     assert "18 pcs" in right_aligned["answer"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("separate_outer_column", [False, True], ids=["wide-quantity", "missing-price-header"])
+async def test_ruled_inventory_uses_column_geometry_for_a_far_right_value(
+    visual_chat, db_session, monkeypatch, tmp_path, separate_outer_column,
+):
+    owner, ask = visual_chat
+    monkeypatch.setattr(get_settings(), "upload_dir", str(tmp_path))
+    owner_dir = tmp_path / str(owner.id)
+    owner_dir.mkdir()
+    path = owner_dir / "inventory.png"
+    with Image.new("RGB", (600, 400), "white") as image:
+        draw = ImageDraw.Draw(image)
+        dividers = [30, 252, 570]
+        if separate_outer_column:
+            dividers.insert(-1, 450)
+        for x in dividers:
+            draw.line((x, 24, x, 260), fill="black", width=2)
+        for y in (24, 76, 132, 260):
+            draw.line((dividers[0], y, dividers[-1], y), fill="black", width=2)
+        draw.text((60, 40), "Item", fill="black")
+        draw.text((300, 40), "Quantity", fill="black")
+        draw.text((60, 96), "Hex bolts", fill="black")
+        draw.text((510, 96), "19", fill="black")
+        image.save(path)
+    source = await _source(db_session, owner.id, path.name, path=path, ocr=[
+        {"text": text, "bbox": box, "confidence": .99}
+        for text, box in [
+            ("Item", [.10, .10, .20, .16]),
+            ("Quantity", [.50, .10, .60, .16]),
+            ("Hex bolts", [.10, .24, .29, .30]),
+            ("19", [.85, .24, .90, .30]),
+        ]
+    ])
+    await db_session.commit()
+
+    result = await ask("How many hex bolts are shown in the image?", source)
+    if separate_outer_column:
+        assert result["abstained"] and not result["sources"]
+    else:
+        assert not result["abstained"]
+        assert result["evidenceSelection"]["visualQuantityMethod"] == "image_ocr"
+        assert "Hex bolts  19" in result["answer"]
+
+
+@pytest.mark.asyncio
+async def test_implicit_quantity_reports_lookup_failure_unless_text_supports_the_value(
+    visual_chat, db_session, monkeypatch, tmp_path,
+):
+    owner, ask = visual_chat
+    image = await _source(db_session, owner.id, "stock.png", path=tmp_path / "stock.png",
+                          ocr=_ocr_inventory(24))
+    text = "The workshop currently has 8 hex bolts."
+    document, (chunk,) = await create_document_with_chunks(
+        db_session, owner.id, name="current-stock.pdf", chunks=[{"content": text, "page": 1}],
+    )
+    await db_session.commit()
+    image_evidence = SourceChunk("image-chunk", "Hex bolts 24 pcs", .99, str(image.id), image.name, 1)
+    retrieve = AsyncMock(side_effect=[
+        [image_evidence],
+        [image_evidence, SourceChunk(str(chunk.id), text, .91, str(document.id), document.name, 1)],
+    ])
+    error_detail = "internal visual index failure"
+    visual_lookup = AsyncMock(side_effect=DBAPIError(None, None, RuntimeError(error_detail)))
+    monkeypatch.setattr(generation_service, "retrieve_evidence", retrieve)
+    monkeypatch.setattr(visual_quantities, "resolve_visual_quantity", visual_lookup)
+
+    failed = await ask("How many hex bolts?", image, document)
+    assert failed["abstained"] and not failed["sources"]
+    assert failed["evidenceSelection"]["answerStatus"] == "insufficient_visual_quantity"
+    assert failed["evidenceSelection"]["visualQuantityReason"] == "unavailable"
+    assert "24 pcs" not in failed["answer"] and error_detail not in failed["answer"]
+    visual_lookup.assert_awaited_once()
+
+    supported = await ask("How many hex bolts?", image, document)
+    assert not supported["abstained"] and text in supported["answer"]
+    assert [source["documentId"] for source in supported["sources"]] == [str(document.id)]
+    visual_lookup.assert_awaited_once()
 
 
 @pytest.mark.asyncio

@@ -337,17 +337,33 @@ def test_counted_example_chooses_a_branch_with_body_evidence_inside_the_budget()
 
 
 @pytest.mark.asyncio
-async def test_shared_word_in_a_standalone_heading_does_not_extend_the_focused_topic():
-    solar, maintenance = ["Solar Energy"], ["Solar Panel Maintenance"]
+@pytest.mark.parametrize("colliding_alias", [False, True], ids=["shared-word", "different-expansion"])
+async def test_unrelated_standalone_heading_does_not_extend_the_focused_topic(colliding_alias):
+    solar = ["Solar Energy"]
     body = "Solar energy harnesses radiant light and heat from the sun."
     rows = [
         dict(chunk(0, solar, "Solar Energy"), element_type="heading"),
         chunk(1, solar, body),
-        dict(chunk(2, maintenance, "Solar Panel Maintenance"), element_type="heading"),
-        chunk(3, maintenance, "Once a month, inspect fasteners for corrosion."),
     ]
     rows[0]["page"] = rows[1]["page"] = 1
-    rows[2]["page"] = rows[3]["page"] = 2
+    expected = ["Solar Energy", body]
+    if colliding_alias:
+        alias_heading = "Panel maintenance (PM)"
+        continuation = "Clean photovoltaic surfaces after a dust storm."
+        rows.extend([
+            dict(chunk(2, [*solar, alias_heading], alias_heading), element_type="heading", page=1),
+            dict(chunk(3, ["PM"], "PM"), element_type="heading", page=2),
+            dict(chunk(4, ["PM"], continuation), page=2),
+        ])
+        expected.extend([alias_heading, "PM", continuation])
+        boundary = "Project management (PM)"
+    else:
+        boundary = "Solar Panel Maintenance"
+    page = rows[-1]["page"] + 1
+    rows.extend([
+        dict(chunk(len(rows), [boundary], boundary), element_type="heading", page=page),
+        dict(chunk(len(rows) + 1, [boundary], "This chapter describes unrelated material."), page=page),
+    ])
 
     class FixtureDB:
         @asynccontextmanager
@@ -362,7 +378,7 @@ async def test_shared_word_in_a_standalone_heading_does_not_extend_the_focused_t
     expanded, _ = await expand_topic_context(FixtureDB(), OWNER, [seed], question="Explain solar energy")
 
     focused = [item for item in expanded if item.topic_context_kind == "focused_section"]
-    assert [item.content for item in focused] == ["Solar Energy", body]
+    assert [item.content for item in focused] == expected
 
 
 def test_retrieved_formula_recovers_named_subtopic_not_adjacent_topic():

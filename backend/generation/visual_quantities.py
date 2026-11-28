@@ -1,6 +1,7 @@
 """Answer explicit quantity questions from an owned source image."""
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 import re
@@ -192,6 +193,8 @@ class OcrCell:
     text: str
     x0: float
     x1: float
+    y0: float
+    y1: float
 
 
 def _line_parts(ocr: Sequence[dict]) -> list[list[OcrCell]]:
@@ -214,14 +217,33 @@ def _line_parts(ocr: Sequence[dict]) -> list[list[OcrCell]]:
             line.append(run)
         else:
             rows.append([run])
-    return [[OcrCell(text, x0, x1) for _, _, x0, x1, text in sorted(row, key=lambda part: part[2])] for row in rows]
+    return [[OcrCell(text, x0, x1, y0, y1) for y0, y1, x0, x1, text in sorted(row, key=lambda part: part[2])]
+            for row in rows]
 
 
 _LABEL_HEADER = re.compile(r"(?:item|product|material|part|component)(?:s|\s+(?:name|description))?|description|name", re.I)
 _QUANTITY_HEADER = re.compile(rf"(?:qty\.?|quantity|count|amount)(?:\s*\(\s*({_UNIT})\s*\))?", re.I)
 
 
-def _table_rows(lines: Sequence[Sequence[OcrCell]]) -> list[QuantityRow] | None:
+def _ruled_quantity_cell(pixels, item_header: OcrCell, quantity_header: OcrCell, value: OcrCell) -> bool:
+    """Use continuous ruled columns to disambiguate a distant outer cell."""
+    if pixels is None:
+        return False
+    height, width = pixels.shape
+    top = round((quantity_header.y0 + quantity_header.y1) * height / 2)
+    bottom = round((value.y0 + value.y1) * height / 2)
+    if bottom - top < 12:
+        return False
+    dark_columns = (pixels[top:bottom] < 145).mean(axis=0) >= .90
+    strips = re.finditer(r"1+", "".join("1" if dark else "0" for dark in dark_columns))
+    rules = [run.start() / width for run in strips if run.end() - run.start() <= max(3, width * .02)]
+    left_border = any(x < item_header.x0 for x in rules)
+    separator = any(item_header.x1 < x < min(quantity_header.x0, value.x0) for x in rules)
+    right_border = next((x for x in rules if x > quantity_header.x1), None)
+    return left_border and separator and right_border is not None and value.x1 < right_border
+
+
+def _table_rows(lines: Sequence[Sequence[OcrCell]], load_grid: Callable | None = None) -> list[QuantityRow] | None:
     """Pair cells beneath actual Item and Quantity headers when both exist."""
     for index, headers in enumerate(lines):
         labels = [column for column, cell in enumerate(headers) if _LABEL_HEADER.fullmatch(cell.text)]
@@ -241,6 +263,7 @@ def _table_rows(lines: Sequence[Sequence[OcrCell]]) -> list[QuantityRow] | None:
         upper = ((anchor + anchors[quantity_column + 1]) / 2 if quantity_column + 1 < len(anchors) else
                  min(quantity_header.x1 + padding, anchor + (anchor - anchors[quantity_column - 1]) / 2))
         result = []
+        grid = None
         for line in lines[index + 1:]:
             if any(_QUANTITY_HEADER.fullmatch(cell.text) for cell in line):
                 break
@@ -249,9 +272,16 @@ def _table_rows(lines: Sequence[Sequence[OcrCell]]) -> list[QuantityRow] | None:
                 center = (cell.x0 + cell.x1) / 2
                 column = min(range(len(anchors)), key=lambda col: abs(anchors[col] - center))
                 if column == quantity_column and not lower <= center <= upper:
-                    # OCR may omit an outer header. A distant cell beyond the
-                    # inferred quantity column remains unassigned.
-                    continue
+                    # Only extend the outer column when its physical right
+                    # edge is visible. OCR can miss a header such as Price.
+                    if (quantity_column != len(anchors) - 1 or center < upper
+                            or not _VALUE.fullmatch(cell.text)):
+                        continue
+                    if load_grid is not None:
+                        grid = load_grid()
+                        load_grid = None
+                    if not _ruled_quantity_cell(grid, headers[labels[0]], quantity_header, cell):
+                        continue
                 columns[column].append(cell.text)
             label = " ".join(columns[labels[0]])
             value = " ".join(columns[quantity_column])
@@ -264,9 +294,9 @@ def _table_rows(lines: Sequence[Sequence[OcrCell]]) -> list[QuantityRow] | None:
     return None
 
 
-def _quantity_rows(ocr: Sequence[dict]) -> list[QuantityRow]:
+def _quantity_rows(ocr: Sequence[dict], load_grid: Callable | None = None) -> list[QuantityRow]:
     lines = _line_parts(ocr)
-    table = _table_rows(lines)
+    table = _table_rows(lines, load_grid)
     if table is not None:
         return table
     rows = []
@@ -348,7 +378,36 @@ def _read_image(image: ImageRegion, owner: UUID, settings, request: QuantityRequ
             except (OcrBudgetExhausted, OcrPageFailed, OcrUnavailable):
                 pass
     ocr = [line for line in ocr if isinstance(line, dict)]
-    rows = _quantity_rows(ocr)
+
+    def load_grid():
+        from io import BytesIO
+
+        import numpy as np
+        from PIL import Image
+        from documents.figures import render_figure_png
+
+        # The rendered crop uses display coordinates. Only trust rule
+        # positions when OCR used that same orientation and coordinate frame.
+        x0, y0, x1, y1 = bbox
+        for line in ocr:
+            source_box = _bbox(line.get("bbox"))
+            if not source_box:
+                return None
+            left, top, right, bottom = source_box
+            display = ((left - x0) / (x1 - x0), (top - y0) / (y1 - y0),
+                       (right - x0) / (x1 - x0), (bottom - y0) / (y1 - y0))
+            reading = _bbox(line.get("reading_bbox")) or source_box
+            if any(abs(a - b) > .01 for a, b in zip(display, reading)):
+                return None
+        try:
+            png = render_figure_png(_owner_path(image, owner, settings), image.page, bbox)
+            with Image.open(BytesIO(png)) as frame:
+                frame.thumbnail((900, 900))
+                return np.asarray(frame.convert("L"))
+        except (OSError, ValueError, RuntimeError):
+            return None
+
+    rows = _quantity_rows(ocr, load_grid)
     selected = _match_rows(rows, request)
     if selected:
         return selected, None

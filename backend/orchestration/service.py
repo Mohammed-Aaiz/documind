@@ -321,7 +321,7 @@ async def stream_with_memory(db: Any, *, user_id: str, session_id: str, question
                                 db, user_id, document_ids, settings, visual_request, pdf_fallback=True,
                             )
                 except DBAPIError:
-                    pass
+                    visual_answer = unavailable_visual_quantity("unavailable")
     if visual_answer is not None:
         chunks = []
         graph_rag_status = "not_requested"
@@ -434,9 +434,12 @@ async def stream_with_memory(db: Any, *, user_id: str, session_id: str, question
         warnings.append("No documents are selected. Select one or more documents to search.")
     if abstained and visual_answer is not None:
         reason = evidence_selection.get("visualQuantityReason")
-        answer = ("More than one source image could match. Select the document and specify the page or figure."
-                  if reason == "multiple_images" else
-                  "I couldn't read a reliable quantity or count from the selected source image.")
+        if reason == "multiple_images":
+            answer = "More than one source image could match. Select the document and specify the page or figure."
+        elif reason == "unavailable":
+            answer = "I couldn't check image quantities right now. Try again."
+        else:
+            answer = "I couldn't read a reliable quantity or count from the selected source image."
     elif abstained:
         answer = "I don't have enough supported evidence to answer this reliably. Try a more specific question or add relevant documents."
     if graph_rag_status == "unavailable":
