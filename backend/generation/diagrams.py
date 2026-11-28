@@ -99,10 +99,19 @@ def _step_groups(blocks: Sequence[EvidenceBlock]) -> list[list[tuple[int, str, i
         # working/steps/process heading supplies the procedural context.
         procedural = bool(re.search(r"\b(?:steps?|working|procedure|process|operation|sequence)\b", context, re.I))
         # The last heading is often the numbered body/"Working step N".
-        if len(path) > 1:
+        if len(path) > 1 and re.match(r"^\s*(?:\d+[.)]|(?:working\s+)?step\s+\d+\b)", path[-1], re.I):
             path = path[:-1]
         group = block.topic_context_id if block.topic_context_kind == "section_window" else None
-        identity = (block.document_id or ("block", block.index), group or path or block.section or ("block", block.index))
+        if group:
+            # A recovered window may span extraction roots or page headers.
+            # Keep actual procedure names while ignoring incidental roots.
+            procedure_path = tuple(heading for heading in path if re.search(
+                r"\b(?:startup|shutdown|start-up|shut-down|procedure|process|operation|sequence)\b",
+                heading, re.I,
+            ) and not re.match(r"^\s*\d+[.)]", heading))
+            identity = (block.document_id or ("block", block.index), group, procedure_path)
+        else:
+            identity = (block.document_id or ("block", block.index), path or block.section or ("block", block.index))
         for match in _STEP.finditer(block.content):
             sentences = split_sentences(match.group(2))
             if not sentences:
@@ -162,9 +171,14 @@ def _nodes_and_edges(diagram: str) -> tuple[list[tuple[str, list[int]]], list[tu
             continue
         if _DIAGRAM_DECORATION_RE.fullmatch(line):
             # Box borders express no connection. Bare shafts/arrows do.
-            if not re.search(r"[+┌┐└┘─━_=]", line) and re.search(r"[|│↓↑vV^▼▲<>]", line):
+            if not re.search(r"[+┌┐└┘─━_=]", line) and re.search(r"[|│↓↑vV^▼▲<>←→]", line):
                 flush()
-                pending = "reverse" if re.search(r"[↑^▲<]", line) else "forward"
+                if re.search(r"[↑^▲<←]", line):
+                    pending = "reverse"
+                elif re.search(r"[↓vV▼>→]", line):
+                    pending = "forward"
+                elif pending is None:
+                    pending = "forward"
             continue
         horizontal = re.split(r"([-]+>|→|⇒|<[-]+)", line)
         if len(horizontal) > 1:
@@ -194,11 +208,11 @@ def connections_supported(diagram: str, blocks: Sequence[EvidenceBlock]) -> bool
     nodes, edges = _nodes_and_edges(diagram)
     by_index = {block.index: block for block in blocks}
     step_edges = set()
-    numbered_step_edges = set()
+    numbered_step_edges = []
     for group in _step_groups(blocks):
         for left, right in zip(group, group[1:]):
             step_edges.add((_key(f"{left[0]}. {left[1]}"), left[2], _key(f"{right[0]}. {right[1]}"), right[2]))
-            numbered_step_edges.add((left[0], left[2], right[0], right[2]))
+            numbered_step_edges.append((left, right))
     for left_index, right_index in edges:
         left, left_cites = nodes[left_index]
         right, right_cites = nodes[right_index]
@@ -207,8 +221,13 @@ def connections_supported(diagram: str, blocks: Sequence[EvidenceBlock]) -> bool
         left_number = re.match(r"\s*(\d+)[.)]", left)
         right_number = re.match(r"\s*(\d+)[.)]", right)
         if left_number and right_number and any(
-            (int(left_number.group(1)), a, int(right_number.group(1)), b) in numbered_step_edges
-            for a in left_cites for b in right_cites
+            int(left_number.group(1)) == a[0] and a[2] in left_cites
+            and int(right_number.group(1)) == b[0] and b[2] in right_cites
+            and bool(_terms(left_number.string[left_number.end():]))
+            and _terms(left_number.string[left_number.end():]) <= _terms(a[1])
+            and bool(_terms(right_number.string[right_number.end():]))
+            and _terms(right_number.string[right_number.end():]) <= _terms(b[1])
+            for a, b in numbered_step_edges
         ):
             # Short heading labels remain readable when the source sentence is
             # too long to wrap into separately checked, unsupported fragments.
@@ -244,7 +263,7 @@ def connections_supported(diagram: str, blocks: Sequence[EvidenceBlock]) -> bool
                 left_end = max(word.end() for word in words if word.group() in left_only)
                 right_start = min(word.start() for word in words if word.group() in right_only)
                 predicates = list(_RELATION.finditer(clause, left_end, right_start)) if left_end < right_start else []
-                if len(predicates) == 1:
+                if len(predicates) == 1 and not clause[left_end:predicates[0].start()].strip():
                     supported = True
                     break
             if supported:

@@ -78,7 +78,7 @@ from generation.types import AnswerFormat, GenerationUnavailableError
 from orchestration.service import (
     ConversationSessionNotFound, SessionBusyError, require_session, stream_with_memory,
 )
-from conversation.routes import Workspace, ConversationTask, serialize_answer
+from conversation.routes import Workspace, ConversationTask, AnswerMode, serialize_answer
 from session.store import InvalidConversationIdError, conversation_key
 from storage.database import async_session, get_db
 
@@ -331,6 +331,8 @@ class WebRTCOfferRequest(BaseModel):
     answerFormat: str = Field(default="10")
     workspace: Workspace = "student"
     task: ConversationTask = "answer"
+    answerMode: AnswerMode = "original"
+    documentIds: list[uuid.UUID] | None = Field(default=None, max_length=100)
 
 
 class WebRTCOfferResponse(BaseModel):
@@ -363,6 +365,8 @@ class VoiceWebRTCSession:
         answer_format: AnswerFormat,
         workspace: str = "student",
         task: str = "answer",
+        answer_mode: AnswerMode = "original",
+        document_ids: list[str] | None = None,
     ) -> None:
         if not AIORTC_AVAILABLE:  # pragma: no cover
             raise RuntimeError(AIORTC_ERROR or "aiortc unavailable")
@@ -372,6 +376,8 @@ class VoiceWebRTCSession:
         self.answer_format = answer_format
         self.workspace = workspace
         self.task = task
+        self.answer_mode = answer_mode
+        self.document_ids = document_ids
         self._turn_started_at: float | None = None
         self._first_audio_ms: int | None = None
         # No STUN/TURN: host candidates only.  This is what keeps the call on
@@ -400,6 +406,7 @@ class VoiceWebRTCSession:
         self._barged_this_utterance = False
         self._resampler = None
         self._closed = False
+        self._close_task: asyncio.Task | None = None
         self._threshold = float(get_settings().vad_threshold)
         self._silence_seconds = max(0.1, get_settings().vad_silence_ms / 1000)
         self._min_speech_windows = max(
@@ -490,6 +497,8 @@ class VoiceWebRTCSession:
                 self.answer_format = AnswerFormat.coerce(payload.get("answerFormat"))
             except ValueError:
                 pass
+        elif kind == "answer_mode" and payload.get("answerMode") in ("original", "simple"):
+            self.answer_mode = payload["answerMode"]
 
     async def _announce_ready(self) -> None:
         status = await asyncio.to_thread(voice_vad.vad_status)
@@ -498,6 +507,7 @@ class VoiceWebRTCSession:
                 "type": "ready",
                 "sessionId": self.session_id,
                 "workspace": self.workspace,
+                "answerMode": self.answer_mode,
                 "stt": "whisper-local",
                 "tts": voice.tts_engine_name(),
                 "vad": status,
@@ -654,6 +664,8 @@ class VoiceWebRTCSession:
                     answer_format=self.answer_format,
                     workspace=self.workspace,
                     task=self.task,
+                    answer_mode=self.answer_mode,
+                    document_ids=self.document_ids,
                 )
                 try:
                     async for event in stream:
@@ -895,20 +907,33 @@ class VoiceWebRTCSession:
             logger.info("WebRTC peer disconnected (session %s)", self.id)
 
     async def close(self) -> None:
-        if self._closed:
-            return
-        self._closed = True
-        self._turn_generation += 1
-        self.track.stop()
-        if self._reader_task is not None:
-            self._reader_task.cancel()
-        if self._turn_task is not None and self._turn_task is not asyncio.current_task() and not self._turn_task.done():
-            self._turn_task.cancel()
+        if self._close_task is None:
+            self._closed = True
+            self._turn_generation += 1
+            self._close_task = asyncio.create_task(self._teardown(asyncio.current_task()))
+        await asyncio.shield(self._close_task)
+
+    async def _teardown(self, caller: asyncio.Task | None) -> None:
+        # Closing may be requested by the turn itself after a fatal error.
+        # Await other owned tasks so their async-generator / DB cleanup finishes
+        # before the session disappears or application shutdown closes the loop.
+        pending = {
+            task for task in (self._reader_task, self._turn_task)
+            if task is not None and task is not caller and not task.done()
+        }
         try:
-            await self.pc.close()
-        except Exception:  # pragma: no cover - already closed
-            pass
-        _sessions.pop(self.id, None)
+            self.track.stop()
+            for task in pending:
+                task.cancel()
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
+        finally:
+            try:
+                await self.pc.close()
+            except Exception:  # pragma: no cover - already closed
+                logger.debug("Failed to close WebRTC peer", exc_info=True)
+            finally:
+                _sessions.pop(self.id, None)
 
 
 def _json_safe_sources(chunks) -> list[dict]:
@@ -951,11 +976,13 @@ async def create_session(
     answer_format: AnswerFormat,
     workspace: str = "student",
     task: str = "answer",
+    answer_mode: AnswerMode = "original",
+    document_ids: list[str] | None = None,
 ) -> VoiceWebRTCSession:
     """Create and register one call.  Kept separate so tests can drive it."""
     session = VoiceWebRTCSession(
         user_id=user_id, session_id=session_id, answer_format=answer_format,
-        workspace=workspace, task=task,
+        workspace=workspace, task=task, answer_mode=answer_mode, document_ids=document_ids,
     )
     _sessions[session.id] = session
     return session
@@ -1007,6 +1034,8 @@ async def webrtc_offer(
         answer_format=answer_format,
         workspace=body.workspace,
         task=body.task,
+        answer_mode=body.answerMode,
+        document_ids=None if body.documentIds is None else list(dict.fromkeys(str(value) for value in body.documentIds)),
     )
     try:
         answer_sdp = await session.handle_offer(body.sdp, body.type)

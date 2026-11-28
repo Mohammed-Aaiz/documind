@@ -11,6 +11,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Sequence
+from generation.diagnostic_capture import enabled, record, sources
 
 if TYPE_CHECKING:
     from chat.rag import SourceChunk
@@ -82,7 +83,10 @@ async def rerank_candidates(question: str, candidates: Sequence[SourceChunk], *,
     def finish(state, result):
         status.update(status=state, signal="cross-encoder-logit" if state == "ready" else "retrieval-order",
                       latencyMs=int((time.perf_counter() - started) * 1000))
-        return list(result)[:limit], status
+        selected = list(result)[:limit]
+        if enabled():
+            record("reranking_result", status=status, ranked=sources(selected))
+        return selected, status
 
     if not pool:
         return finish("empty", [])
@@ -106,6 +110,8 @@ async def rerank_candidates(question: str, candidates: Sequence[SourceChunk], *,
         logger.warning("Local reranker failed; retaining retrieval order", exc_info=True)
         return finish("error", pool)
     ranked = sorted(range(len(pool)), key=lambda i: (-scores[i], i))
+    if enabled():
+        record("reranker_logits", candidates=sources(pool), logits=scores)
     status["loaded"] = True
     return finish("ready", [replace(pool[i], rerank_position=rank + 1) for rank, i in enumerate(ranked)])
 

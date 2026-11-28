@@ -56,11 +56,12 @@ def test_sqlite_ddl_does_not_mutate_production_metadata(_create_tables):
         "reliability_logs.sources_json",
         "reliability_logs.generation_json",
         "chat_messages.evidence_metadata",
+        "document_index_revisions.payload",
     }
     # 32 before per-page extraction provenance; migration 009 added its two
     # UUID columns, and migration 013 added sixteen owner-scoped KG columns
     # across entities, mentions, relations and extraction status.
-    assert len(uuids) == 50
+    assert len(uuids) == 55  # Visual patches and archived index revisions.
     assert "users.id" in uuids
     assert "documents.user_id" in uuids
     assert "document_structure_elements.parent_id" in uuids

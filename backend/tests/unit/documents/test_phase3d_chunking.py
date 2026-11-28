@@ -271,6 +271,17 @@ class TestHeadings:
         assert chunks[0].meta.heading_path == ("A", "B", "C")
         assert chunks[0].meta.section == "C"
 
+    def test_oversized_section_is_bounded_without_truncating_heading_path(self):
+        long_heading = "Section heading " * 40
+        chunks = chunk_elements(
+            [para("Short body.", page=1, path=[long_heading])],
+            count_tokens=chars4,
+        )
+
+        assert len(chunks) == 1
+        assert chunks[0].meta.heading_path == (long_heading,)
+        assert chunks[0].meta.section == long_heading[:512]
+
 
 # ===========================================================================
 # Long-element splitting and overlap

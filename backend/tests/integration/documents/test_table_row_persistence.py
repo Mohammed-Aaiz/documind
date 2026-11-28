@@ -104,6 +104,43 @@ async def _elements(db, doc) -> list[DocumentStructureElement]:
 
 
 class TestRowPersistence:
+    async def test_oversized_table_section_is_bounded_but_heading_path_is_preserved(
+        self, db_session, create_test_user
+    ):
+        user = await create_test_user(email="rows-long-section@test.com")
+        doc = await _seed_document(db_session, user, name="long-section.pdf")
+        parsed = parse_pdf(_pdf_bytes(ONE_TABLE_PAGE_1))
+        long_heading = "Section heading " * 40
+
+        heading = next(e for e in parsed.elements if e.element_type == "section")
+        table = next(e for e in parsed.elements if e.element_type == "table")
+        long_heading_element = dataclasses.replace(
+            heading, content=long_heading, heading_path=[long_heading]
+        )
+        long_heading_table = dataclasses.replace(
+            table,
+            heading_path=[long_heading],
+            parent_source_id=heading.source_id,
+        )
+        parsed = dataclasses.replace(
+            parsed,
+            elements=[
+                long_heading_element if e is heading else
+                long_heading_table if e is table else e
+                for e in parsed.elements
+            ],
+        )
+
+        await _persist(db_session, doc, parsed)
+        rows = await _rows(db_session, doc)
+        elements = await _elements(db_session, doc)
+
+        persisted_table = next(e for e in elements if e.element_type == "table")
+        assert persisted_table.heading_path == [long_heading]
+        assert len(rows) == 3
+        assert all(row.heading_path == [long_heading] for row in rows)
+        assert all(row.section == long_heading[:512] for row in rows)
+
     async def test_rows_are_persisted_against_the_aggregate_table_element(
         self, db_session, create_test_user
     ):

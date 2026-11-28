@@ -7,11 +7,10 @@
 #   2. Apply pending Alembic migrations through the project's existing workflow.
 #      (main.py's lifespan also brings the schema to head; this makes the step
 #      explicit and keeps a migration failure out of the uvicorn boot path.)
-#   3. Exec uvicorn with a single worker: the QA / Whisper / media singletons
+#   3. Exec uvicorn with a single worker: the Whisper / media singletons
 #      are per-process, so extra workers would each load the models.
 set -eu
 
-QA_DIR="${QA_MODEL_NAME:-/app/models/documind-qa}"
 WHISPER_DIR="${WHISPER_MODEL_NAME:-/app/models/whisper/small}"
 MEDIA_DIR="/app/models/media-verification"
 
@@ -26,7 +25,6 @@ require_dir() {
     fi
 }
 
-require_dir "$QA_DIR"
 require_dir "$WHISPER_DIR"
 require_dir "$MEDIA_DIR"
 
@@ -35,11 +33,11 @@ if [ "$missing" -ne 0 ]; then
     exit 1
 fi
 
-# Embeddings: only a warning. The project resolves a local directory when one
-# exists and otherwise falls back to the (offline) HuggingFace cache/Hub.
+# Embeddings: only a warning. The project verifies a pinned local checkpoint
+# and does not download embedding assets at request time.
 if [ -n "${EMBEDDING_MODEL:-}" ] && [ ! -d "${EMBEDDING_MODEL}" ]; then
     echo "WARNING: EMBEDDING_MODEL='${EMBEDDING_MODEL}' is not a local directory;" >&2
-    echo "         it will be resolved as a model id instead." >&2
+    echo "         embedding requests require a verified local checkpoint." >&2
 fi
 
 echo "Applying database migrations (alembic upgrade head)..."

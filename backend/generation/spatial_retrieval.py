@@ -28,6 +28,7 @@ def select_spatial_regions(layout: dict, question: str, content: str = "", *, li
     """Rank real regions; keep normalized coordinates and exact extracted text."""
     terms = set(content_tokens(question))
     candidates = []
+    observed = []
     for index, region in enumerate((layout.get("regions") or [])[:2000]):
         if not isinstance(region, dict):
             continue
@@ -42,23 +43,50 @@ def select_spatial_regions(layout: dict, question: str, content: str = "", *, li
             continue
         text = str(region.get("text") or "")
         kind = str(region.get("kind") or "text")
+        record = {"id": str(region.get("id", index)), "kind": kind, "bbox": coords,
+                  "text": text[:240], "reading_order": region.get("reading_order", index),
+                  "column": region.get("column"), "caption_for": region.get("caption_for")}
+        observed.append(record)
         overlap = len(terms & set(content_tokens(text)))
         contained = bool(text.strip()) and text.strip() in content
         visual_kind = kind in ("figure", "table", "caption") and bool(_SPATIAL.search(question))
         if not overlap and not contained and not visual_kind:
             continue
-        candidates.append((-(3 * overlap + int(contained) + int(visual_kind)), index,
-                           {"id": str(region.get("id", index)), "kind": kind, "bbox": coords,
-                            "text": text[:240], "reading_order": region.get("reading_order", index),
-                            "column": region.get("column"), "caption_for": region.get("caption_for")}))
+        candidates.append((-(3 * overlap + int(contained) + int(visual_kind)), index, record))
     candidates.sort(key=lambda item: item[:2])
     count = max(1, min(limit, 6))
     chosen = candidates[:count]
     if asks_for_diagram(question):
-        # Preserve one observed figure from this retrieved page even when
-        # overlapping text fills the ranking. Its presence establishes only
-        # page provenance, not that the figure answers the question.
-        figure = next((item for item in candidates if item[2]["kind"] == "figure"), None)
+        figures = [item for item in candidates if item[2]["kind"] == "figure"]
+        for _, _, figure in figures:
+            linked = next((region["text"].strip() for region in observed
+                           if region["caption_for"] == figure["id"] and region["text"].strip()), None)
+            if linked:
+                figure.update(associatedText=linked, association="caption")
+                continue
+            x1, y1, x2, y2 = figure["bbox"]
+            nearby = [(item, item["bbox"]) for item in observed
+                      if item["kind"] in ("text", "caption", "heading") and item["text"].strip()
+                      and item["bbox"][0] < x2 and item["bbox"][2] > x1]
+            above = [(y1 - box[3], item) for item, box in nearby if 0 <= y1 - box[3] <= .035]
+            below = [(box[1] - y2, item) for item, box in nearby if 0 <= box[1] - y2 <= .035]
+            if not above or not below:
+                continue
+            previous = min(above, key=lambda pair: pair[0])[1]["text"].strip()
+            following = min(below, key=lambda pair: pair[0])[1]["text"].strip()
+            names = set(re.findall(r"\(([A-Z][A-Z0-9]{1,8})\)", previous))
+            # A nearby text block alone does not identify a figure. Require
+            # the same explicitly named subtype on both sides of the crop.
+            if 1 <= len(following.split()) <= 12 and names & set(re.findall(r"\b[A-Z][A-Z0-9]{1,8}\b", following)):
+                previous = re.sub(r"^conversion[ \t]*\n\s*", "", previous, flags=re.I)
+                figure.update(associatedText=previous, association="adjacent_text")
+        # Keep the best identified figure available independently of the text
+        # ranking. Unassociated regions are still inspectable spatial evidence.
+        associated = [item for item in figures if item[2].get("association")]
+        figure = min(associated, key=lambda item: (
+            -len(terms & set(content_tokens(item[2]["associatedText"]))), item[1]
+        ), default=None)
+        figure = figure or (figures[0] if figures else None)
         if figure and figure not in chosen:
             chosen = chosen[:-1] + [figure]
     selected = [item[2] for item in chosen]

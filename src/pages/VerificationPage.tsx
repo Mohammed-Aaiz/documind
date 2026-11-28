@@ -1,4 +1,4 @@
-import React, { useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { Page } from '../types';
 import { apiAnalyzeMedia, ApiError, ApiMediaVerificationResult } from '../lib/api';
 
@@ -54,6 +54,8 @@ export const VerificationPage: React.FC<VerificationPageProps> = () => {
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const inputRef = useRef<HTMLInputElement>(null);
+  const request = useRef<AbortController | null>(null);
+  useEffect(() => () => { request.current?.abort(); }, []);
 
   const analyzing = status === 'analyzing';
 
@@ -91,14 +93,18 @@ export const VerificationPage: React.FC<VerificationPageProps> = () => {
   };
 
   const handleAnalyze = async () => {
-    if (!file || analyzing) return;
+    if (!file || request.current) return;
+    const abort = new AbortController();
+    request.current = abort;
     setStatus('analyzing');
     setError(null);
     try {
-      const res = await apiAnalyzeMedia(file);
+      const res = await apiAnalyzeMedia(file, abort.signal);
+      if (abort.signal.aborted) return;
       setResult(res);
       setStatus('success');
     } catch (err) {
+      if (abort.signal.aborted) return;
       const message =
         err instanceof ApiError
           ? err.status === 401
@@ -107,6 +113,8 @@ export const VerificationPage: React.FC<VerificationPageProps> = () => {
           : 'Could not reach the verification service. Please try again.';
       setError(message);
       setStatus('error');
+    } finally {
+      if (request.current === abort) request.current = null;
     }
   };
 

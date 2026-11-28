@@ -194,8 +194,13 @@ async def replace_document_structure(
                             if element.heading_path
                             else None
                         ),
+                        # ``section`` is a compact VARCHAR(512) convenience
+                        # field. Keep complete heading provenance in the JSON
+                        # ``heading_path`` column, while bounding this leaf.
                         section=(
-                            element.heading_path[-1] if element.heading_path else None
+                            element.heading_path[-1][:512]
+                            if element.heading_path
+                            else None
                         ),
                         token_count=record.token_count,
                         parser_version=parsed.parser_version,

@@ -25,6 +25,14 @@ from copy import deepcopy
 
 import fitz  # PyMuPDF
 import docx
+from documents.figures import RASTER_IMAGE_TYPES, raster_figure
+from documents.image_ocr import (
+    MAX_FIGURES_PER_DOCUMENT,
+    MAX_FIGURE_OCR_PIXELS,
+    MAX_FIGURE_OCR_REGIONS,
+    enrich_pdf_image_ocr,
+    mark_countable_pdf_figures,
+)
 from documents.spatial import display_bbox, native_page_layout, native_page_size, native_text_blocks, page_layout
 
 logger = logging.getLogger(__name__)
@@ -47,6 +55,8 @@ PARSER_VERSIONS = {
     "pdf": "pymupdf-1.28.2",
     "docx": "docx-1.2.0",
     "txt": "txt-utf8-v1",
+    "png": "raster-image-v1",
+    "jpg": "raster-image-v1",
 }
 
 ALLOWED_ELEMENT_TYPES = frozenset({"paragraph", "heading", "table", "list", "text"})
@@ -487,6 +497,11 @@ def _extract_pdf_with_coverage(
                             spatial_layout["reading_coordinates"] = "orientation-corrected-normalized"
                             spatial_layout["ocr_rotation"] = result.rotation
                             ocr_text = "\n".join(r["text"] for r in spatial_layout["regions"])
+                            spatial_layout["regions"].append({
+                                "id": "page-image", "kind": "figure", "bbox": [0., 0., 1., 1.],
+                                "text": ocr_text[:8000], "ocr_status": "recognized",
+                                "ocr_regions": detected_regions[:MAX_FIGURE_OCR_REGIONS],
+                            })
                         element = _ocr_page_element(page_num + 1, heading_path, ocr_text)
                         if detected_regions:
                             element.bbox_x0 = min(r["bbox"][0] for r in detected_regions) * float(page.rect.width)
@@ -679,6 +694,32 @@ def _extract_pdf_with_coverage(
                     bbox_x0=block_bbox[0], bbox_y0=block_bbox[1],
                     bbox_x1=block_bbox[2], bbox_y1=block_bbox[3],
                 ))
+
+    # Read bounded embedded image labels after ordinary page extraction. A
+    # chart on a page with a native caption cannot consume the scanned-page
+    # OCR budget or replace the page's native extraction provenance.
+    if ocr_session is not None and not ocr_unavailable and any(
+        record.method == "native" and record.spatial_layout
+        and any(region["kind"] == "figure" for region in record.spatial_layout["regions"])
+        for record in page_records
+    ):
+        figure_session = OcrSession(replace(ocr_session.policy, budget_s=min(25., ocr_session.policy.budget_s)))
+        remaining = MAX_FIGURES_PER_DOCUMENT
+        for record in page_records:
+            if remaining <= 0 or figure_session.pages_left() <= 0:
+                break
+            if record.method == "native" and record.spatial_layout:
+                remaining -= enrich_pdf_image_ocr(doc[record.page_number - 1], record.spatial_layout,
+                                                  figure_session, remaining)
+
+    if not pages_usable:
+        remaining = MAX_FIGURES_PER_DOCUMENT
+        for record in page_records:
+            if remaining <= 0:
+                break
+            if record.spatial_layout:
+                remaining -= mark_countable_pdf_figures(doc[record.page_number - 1],
+                                                        record.spatial_layout, limit=min(4, remaining))
 
     doc.close()
     return elements, PageCoverage(
@@ -1040,10 +1081,62 @@ def extract_document(
     """
     if file_type == "pdf":
         return _extract_pdf_with_coverage(path, ocr_policy)
+    if file_type in RASTER_IMAGE_TYPES:
+        return _extract_raster_with_coverage(path, ocr_policy)
     extractor = EXTRACTORS.get(file_type)
     if extractor is None:
         raise ValueError(f"Unsupported file type: {file_type}")
     return extractor(path), None
+
+
+def _extract_raster_with_coverage(
+    path: Path, ocr_policy: OcrPolicy | None,
+) -> tuple[list[ExtractedElement], PageCoverage]:
+    """Treat one validated raster upload as a figure with optional OCR text."""
+    import numpy as np
+
+    box = [0., 0., 1., 1.]
+    session = OcrSession(ocr_policy)
+    result = None
+    failure = "ocr_disabled"
+    with raster_figure(path, 1, box, max_pixels=MAX_FIGURE_OCR_PIXELS) as image:
+        width, height = image.size
+        if session.enabled:
+            try:
+                result = session.read(np.asarray(image))
+                failure = None
+            except OcrUnavailable:
+                failure = "ocr_unavailable"
+            except OcrBudgetExhausted:
+                failure = "ocr_budget_exhausted"
+            except OcrPageFailed:
+                failure = "ocr_failed"
+
+    lines = list(result.regions[:MAX_FIGURE_OCR_REGIONS]) if result else []
+    source_text = result.text if result else ""
+    # Even a standalone quantity such as "12" is useful evidence, while a
+    # PDF's native page-coverage rule still ignores bare folio numbers.
+    usable = count_usable_chars(source_text)
+    if not usable and failure is None:
+        failure = "ocr_failed"
+    layout = page_layout(width, height, [{
+        "id": "image-1", "kind": "figure", "bbox": box,
+        "text": source_text[:8000], "ocr_regions": lines,
+        "ocr_status": "recognized" if usable else "no_text" if failure == "ocr_failed" else failure,
+    }], method="raster-image-ocr")
+    page = PageExtraction(
+        page_number=1, method="ocr" if usable else "none", text_chars=usable,
+        ocr_engine=result.engine if usable else None, ocr_engine_version=result.engine_version if usable else None,
+        ocr_confidence=result.mean_confidence if usable else None, ocr_rotation=result.rotation if usable else None,
+        ocr_seconds=result.seconds if usable else None, failure_reason=failure, spatial_layout=layout,
+    )
+    elements = [_ocr_page_element(1, [], source_text)] if usable else []
+    return elements, PageCoverage(
+        pages_total=1, pages_usable=int(bool(usable)), unusable_pages=() if usable else (1,),
+        ocr_pages=(1,) if usable else (), ocr_failed_pages=(1,) if failure == "ocr_failed" else (),
+        ocr_attempted=session.enabled, ocr_unavailable=failure == "ocr_unavailable",
+        ocr_engine=result.engine if usable else None, pages=(page,),
+    )
 
 
 # ===========================================================================

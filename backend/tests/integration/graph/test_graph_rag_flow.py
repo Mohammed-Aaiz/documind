@@ -144,6 +144,17 @@ class TestRetrievalAdapterDualPath:
         assert [r.chunk_id for r in refs] == ["chunk-1"]
 
 
+from generation.service import retrieve_evidence as _real_retrieve_evidence
+
+
+async def _structural_evidence(db, user_id, question, top_k=5, answer_format=None, **kwargs):
+    # This suite covers deterministic structural retrieval. Query-aware hybrid/visual
+    # routing has dedicated scope tests; disabling that optional path avoids running
+    # PostgreSQL vector SQL in SQLite, while preserving the real structural queries.
+    return await _real_retrieve_evidence(db, user_id, question, top_k, answer_format,
+                                         query_routing=False)
+
+
 class TestAskEndpointProvenance:
     async def test_ask_returns_additive_provenance_and_reliability(
         self, client, db_session, create_test_user
@@ -164,22 +175,10 @@ class TestAskEndpointProvenance:
             str(rows[0].id), DOCUMENT_CHUNKS[0]["content"], 0.81
         )
 
-        from brain.types import QaResult
-
-        qa_result = QaResult(
-            answer="vermilion coating cures in six hours",
-            score=0.9,
-            start=0,
-            end=len("vermilion coating cures in six hours"),
-        )
-
         with patch(
-            "brain.adapters.retrieve_chunks",
+            "chat.rag.retrieve_chunks",
             new=AsyncMock(return_value=[semantic_hit]),
-        ), patch(
-            "brain.adapters.qa_adapter",
-            new=AsyncMock(return_value=qa_result),
-        ):
+        ), patch("generation.service.retrieve_evidence", new=_structural_evidence):
             resp = await client.post(
                 "/api/chat/ask",
                 json={
@@ -217,7 +216,8 @@ class TestAskEndpointProvenance:
         ):
             assert key in reliability, f"reliability is missing {key}"
 
-        assert reliability["pipelineVersion"] == "dual-path-graph-rag-v1"
+        from orchestration.service import PIPELINE_VERSION
+        assert reliability["pipelineVersion"] == PIPELINE_VERSION
         assert reliability["fusionEnabled"] is True
 
         counts = (
@@ -247,22 +247,10 @@ class TestAskEndpointProvenance:
 
         semantic_hit = _semantic_hit(str(rows[0].id), DOCUMENT_CHUNKS[0]["content"], 0.8)
 
-        from brain.types import QaResult
-
-        qa_result = QaResult(
-            answer="vermilion coating cures in six hours",
-            score=0.9,
-            start=0,
-            end=len("vermilion coating cures in six hours"),
-        )
-
         with patch(
-            "brain.adapters.retrieve_chunks",
+            "chat.rag.retrieve_chunks",
             new=AsyncMock(return_value=[semantic_hit]),
-        ), patch(
-            "brain.adapters.qa_adapter",
-            new=AsyncMock(return_value=qa_result),
-        ):
+        ), patch("generation.service.retrieve_evidence", new=_structural_evidence):
             ask = await client.post(
                 "/api/chat/ask",
                 json={"question": "Reference Manual curing time", "topK": 5},
@@ -295,14 +283,9 @@ class TestAskEndpointProvenance:
         )
         token = login.json()["access_token"]
 
-        from brain.types import QaResult
-
         with patch(
-            "brain.adapters.retrieve_chunks", new=AsyncMock(return_value=[])
-        ), patch(
-            "brain.adapters.qa_adapter",
-            new=AsyncMock(return_value=QaResult("", 0.0, 0, 0)),
-        ):
+            "chat.rag.retrieve_chunks", new=AsyncMock(return_value=[])
+        ), patch("generation.service.retrieve_evidence", new=_structural_evidence):
             resp = await client.post(
                 "/api/chat/ask",
                 json={"question": "Anything at all?", "topK": 5},

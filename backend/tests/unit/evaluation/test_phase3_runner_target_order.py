@@ -215,6 +215,6 @@ def test_fixture_validates_then_refuses_existing_name_before_creating():
     text = Path(integration_db.__file__).read_text(encoding="utf-8")
     body = text[text.index("def provisioned_integration_database"):]
     guard = body.index("assert_isolated_target()")
-    exists = body.index("database_exists(name)")
-    create = body.index("_create_database(name)")
+    exists = body.index("database_exists(name, dsn=dsn)")
+    create = body.index("_create_database(dsn, name)")
     assert guard < exists < create

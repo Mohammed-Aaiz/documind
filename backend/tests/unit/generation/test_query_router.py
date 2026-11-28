@@ -155,3 +155,19 @@ async def test_failed_hosted_router_attempt_is_disclosed_even_when_no_result_ret
         settings=config(query_router_timeout_seconds=.02)), .5)
     assert (result.path, result.source) == ("both", "fallback")
     assert result.hosted is True and result.provider == "groq"
+
+@pytest.mark.parametrize(("question", "expected"), [
+    ("What is photosynthesis?", "semantic"),
+    ("How does A connect to B through C?", "graph"),
+    ("Explain how A connects to B through C", "both"),
+    ("Photosynthesis", "both"),
+])
+def test_local_router_selects_paths_without_provider(monkeypatch, question, expected):
+    from generation import query_router
+    def forbidden(*args, **kwargs):
+        pytest.fail("Local source-only routing must not call a hosted provider")
+    monkeypatch.setattr(query_router, "complete_answer", forbidden)
+    decision = query_router.route_query_locally(question)
+    assert decision.path == expected
+    assert decision.source == "local-rules"
+    assert decision.hosted is False

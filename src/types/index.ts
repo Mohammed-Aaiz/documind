@@ -22,7 +22,7 @@ export interface DocumentFile {
   id: string;
   name: string;
   size: string;
-  type: 'pdf' | 'docx' | 'txt';
+  type: 'pdf' | 'docx' | 'txt' | 'png' | 'jpg' | 'jpeg';
   status: DocumentStatus;
   chunkCount: number;
 }
@@ -69,6 +69,14 @@ export interface ChatSource {
   knowledgeGraphPredicate?: string | null;
   /** Exact source quote used to support the relation. */
   knowledgeGraphQuote?: string | null;
+  spatialRegions?: Array<{
+    id: string; kind: string; text?: string | null;
+    caption_for?: string | null;
+    associatedText?: string | null;
+    association?: 'caption' | 'adjacent_text' | 'visual_quantity' | null;
+    itemBoxes?: number[][] | null;
+    itemBoxCoordinates?: string | null;
+  }> | null;
 }
 
 export interface ChatMessage {
@@ -101,6 +109,8 @@ export interface ChatMessage {
   engine?:
     | 'generative'
     | 'extractive'
+    | 'source-assembly'
+    | 'source-simplification'
     | 'instruct'
     | 'ollama'
     | 'groq'
@@ -108,6 +118,11 @@ export interface ChatMessage {
     | 'deterministic-list';
   /** Requested academic answer format (marks). */
   marks?: number;
+  answerMode?: 'original' | 'simple';
+  originalAnswer?: string;
+  simplificationStatus?: string;
+  evidenceSelection?: Record<string, unknown>;
+
   /**
    * Deterministic verification of a generative answer. `undefined` means the
    * answer came from the extractive path or an older server — it does **not**
@@ -165,15 +180,15 @@ export interface ReliabilitySourceRef {
   content: string;
   relevanceScore: number;
   page: number | null;
-  status: 'VERIFIED' | 'MARGINAL' | 'UNRESOLVED';
-  retrievalPath?: RetrievalPath | null;
+  status: string;
+  retrievalPath?: string | null;
   fusionScore?: number | null;
   structuralHops?: number | null;
   /**
    * `chunk`, `structure_element` or `table_row` — which persisted record backs
    * this source. Never inferred from the score.
    */
-  evidenceKind?: EvidenceKind | null;
+  evidenceKind?: string | null;
   /**
    * Nearest ancestor heading text, reported by the endpoint when the source
    * recorded one at ingestion. Null for legacy chunks that recorded none — an
@@ -191,12 +206,17 @@ export interface ReliabilitySourceRef {
   rowIndex?: number | null;
   /** Whether the row's content embeds the table's header row. Table rows only. */
   headerRepeated?: boolean | null;
+  knowledgeGraphPath?: string | null;
+  knowledgeGraphHops?: number | null;
+  knowledgeGraphPredicate?: string | null;
+  knowledgeGraphQuote?: string | null;
+  spatialRegions?: ChatSource['spatialRegions'];
 }
 
 export interface ReliabilityQueryData {
   question: string;
   answer: string;
-  qaConfidence: number;
+  qaConfidence: number | null;
   retrievalScore: number;
   avgRetrievalScore: number;
   sourceCount: number;
@@ -214,28 +234,22 @@ export interface ReliabilityQueryData {
   hybridSourceCount?: number;
   structuralHopMax?: number;
   pathAgreement?: boolean;
-  /**
-   * Generative-path metadata for this query. Absent/null means the extractive
-   * baseline produced the answer — never that verification passed.
-   */
+  /** Persisted metadata varies with the answer engine and age of the snapshot. */
   generation?: {
-    engine: 'generative';
-    model: string;
-    answerFormat: string;
-    marks: number;
-    latencyMs: number;
-    abstained: boolean;
-    verification: {
-      claimCount: number;
-      supportedClaims: number;
-      unsupportedClaims: string[];
-      uncitedClaims: number;
-      citationAccuracy: number;
-      verified: boolean;
-      status?: string;
-      wrongEntityClaims?: string[];
-    };
-    warnings: string[];
+    engine?: string;
+    model?: string;
+    marks?: number;
+    latencyMs?: number;
+    verification?: {
+      method?: string;
+      verified?: boolean;
+      note?: string;
+      citationReferencesValid?: boolean;
+      claimCount?: number;
+      supportedClaims?: number;
+      unsupportedClaims?: string[];
+      citationAccuracy?: number;
+    } | null;
   } | null;
 }
 

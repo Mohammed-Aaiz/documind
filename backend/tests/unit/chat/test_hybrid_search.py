@@ -60,7 +60,7 @@ async def test_fts_uses_bound_owner_query_and_a_bounded_candidate_pool(monkeypat
     result = await rag.retrieve_hybrid_chunks(db, "owner-1", question, top_k=5)
     dense.assert_awaited_once_with(db, "owner-1", question, top_k=20, iterative_scan=True)
     sql, params = db.calls[0]
-    assert params == {"query": question, "user_id": "owner-1", "candidate_k": 20}
+    assert params == {"query": question, "user_id": "owner-1", "candidate_k": 20, "document_ids": None}
     assert question not in sql and "owner-1" not in sql
     assert "d.user_id = :user_id" in sql
     assert any(c.chunk_id == "lexical" and c.page == 7 for c in result)

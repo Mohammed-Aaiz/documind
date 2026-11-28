@@ -97,9 +97,9 @@ UPLOAD → EXTRACT → CHUNK → EMBED → RETRIEVE → UNDERSTAND → ANSWER �
 - **Fusion** — the two rankings are combined deterministically, preserving the real
   retrieval score, the path that produced each source, the fusion score, structural
   hops, heading path, page and section.
-- **Answering** — the project's own trained DistilBERT QA model, loaded from local
-  artifacts. If it is unavailable, the system reports unavailable; it never substitutes
-  another model or hardcodes an answer.
+- **Answering** — the configured Groq provider generates from retrieved evidence.
+  Provider failures and insufficient evidence are reported. The custom extractive
+  model is retired and is not required for the current answer path.
 
 ### Why structure matters
 
@@ -140,12 +140,12 @@ API and workspace.
 | Stateful conversation (LangGraph turn + Redis memory) | Implemented — Redis is used when reachable; otherwise the API **reports** `memoryBackend: "memory"`. Instruct generator is opt-in and **not** the measured best on the frozen benchmark (see `backend/architecture/DOCUMIND_MODEL_SELECTION_2026-10-17.md`) | `backend/session/`, `backend/orchestration/`, `backend/conversation/`, `POST /api/conversation/{id}/messages` |
 | Duplex voice over WebRTC (server-side Silero VAD + barge-in) | Implemented and measured locally — `aiortc` peer connection, `PiperAudioStreamTrack`, host ICE candidates only (no STUN/TURN). Replaced the former `WS /api/voice/stream` transport; see `backend/architecture/DOCUMIND_WEBRTC_VOICE_2026-10-24.md` | `backend/voice_webrtc.py`, `backend/voice_vad.py`, `src/lib/voiceStream.ts` |
 | Offline, deterministic evaluation harness | Implemented | `backend/evaluation/structure_eval.py` |
-| Docker / production runtime | Implemented, **runtime-verification blocked** | `compose.yaml`, `backend/Dockerfile`, `Dockerfile.frontend` |
+| Docker / production runtime | Isolated local smoke flow verified; public deployment remains unverified | `compose.yaml`, `backend/Dockerfile`, `Dockerfile.frontend` |
 | OCR / scanned-document support | Implemented for **text** (`rapidocr` 3.10.0 on ONNX Runtime, CPU-only, offline; runs only on pages with no usable text layer). Measured CER 0.000 on 300-dpi digital-quality scans, 2.9 s/page, 745 MiB peak RSS, 0 VRAM. **Not** a document parser: scanned tables, columns, handwriting and formulas are not reconstructed — see `backend/architecture/DOCUMIND_OCR_ENGINE_DECISION_2026-10-24.md` | `backend/documents/ocr.py`, `backend/documents/processing.py` |
 | Chart / layout understanding | **Not implemented** | — |
 | Document-manipulation detection | **Not implemented** (distinct from image media verification) | — |
-| Grounded generative answering (local Flan-T5, opt-in engine) | Partially implemented — below the extractive baseline on EM/F1 (see §8) | `backend/generation/`, `POST /api/generation/answer` |
-| Local generator model selection | Retained `google/flan-t5-base`; Qwen2.5-0.5B-Instruct evaluated and rejected (EM 0.093 vs 0.129, 8.7× slower), config sweep within noise | `backend/architecture/DOCUMIND_MODEL_SELECTION_2026-10-17.md` |
+| Grounded generative answering | Implemented using Groq; provider availability and citation checks do not guarantee answer accuracy | `backend/generation/`, `POST /api/generation/answer` |
+| Local generator model selection | Historical research, superseded for production by the Groq-only decision | `backend/architecture/DOCUMIND_MODEL_SELECTION_2026-10-17.md` |
 | Claim-level evidence verification | Lexical attribution is the default. A relation-aware verifier (3-way claim verdicts, contradiction handling) is **opt-in** (`DOCUMIND_VERIFIER=relations`): held-out claim false-accepts 0.571 → 0.000, but frozen-benchmark EM is unchanged and token F1 falls 0.257 → 0.230, so it is not the default | `backend/architecture/DOCUMIND_EVIDENCE_VERIFICATION_2026-10-17.md` |
 | Exam-answer engine (5/10/15 marks) | **Implemented — measured** on the graded fixture (words 17/49/73, key-fact recall 0.62/0.77/0.93, all SUPPORTED); depth is bounded by evidence breadth, so identical output is still possible where only one point is supported — see §55 of `DOCUMIND_PROJECT_CONTEXT.md` | `backend/generation/planning.py` |
 | Mathematical reasoning | **Not implemented** | — |
@@ -178,7 +178,7 @@ flowchart TD
     CHAT --> STRUCT["Structural retrieval<br/>graph traversal"]
     SEM --> FUSE["Deterministic evidence fusion"]
     STRUCT --> FUSE
-    FUSE --> QA[["Local DocuMind QA model<br/>(DistilBERT)"]]
+    FUSE --> QA[["Groq LLM<br/>(server-side API)"]]
     QA --> OUT["Answer + provenance + reliability signals"]
     REL --> PG
     OUT --> FE
@@ -194,8 +194,8 @@ flowchart TD
 3. **Retrieval** — `POST /api/chat/ask` embeds the question, runs the semantic path
    and the structural path, fuses the evidence deterministically, and builds the QA
    context.
-4. **Answering** — the local QA model produces an answer span; `factual_grounded` is
-   the honest signal that the answer span occurs in the supplied context.
+4. **Answering** — the configured Groq model generates from retrieved context.
+   Citation and lexical checks are signals, not proof of factual accuracy.
 5. **Reliability** — the latest query snapshot is persisted per user and read back by
    `GET /api/reliability/last-query`.
 
@@ -417,7 +417,7 @@ Candidate evaluation is a separate runner:
 ./venv/Scripts/python.exe -m evaluation.experiments.run_candidate_model_evaluation
 ```
 
-Current decision: **retain `google/flan-t5-base`** — the config sweep found no quality
+Historical decision, superseded for production by Groq: **retain `google/flan-t5-base`** — the config sweep found no quality
 change beyond noise, and the approved candidate `Qwen/Qwen2.5-0.5B-Instruct` scored
 EM 0.093 / F1 0.189 at 1918 ms p50 against the incumbent's 0.129 / 0.257 at 220 ms
 ([`backend/architecture/DOCUMIND_MODEL_SELECTION_2026-10-17.md`](backend/architecture/DOCUMIND_MODEL_SELECTION_2026-10-17.md)).
@@ -425,8 +425,8 @@ EM 0.093 / F1 0.189 at 1918 ms p50 against the incumbent's 0.129 / 0.257 at 220 
 ### Limitations
 
 This offline harness measures **reference lexical baselines** on a small synthetic
-fixture; it makes no claim about pgvector behaviour or the production QA model's answer
-quality. The extractive answer step is deliberately simple. No external LLM judge and
+fixture; it makes no claim about pgvector behaviour or current Groq answer quality.
+The historical extractive answer step is deliberately simple. No external LLM judge and
 no network are used. See [`backend/evaluation/README.md`](backend/evaluation/README.md).
 
 ---
@@ -437,7 +437,8 @@ no network are used. See [`backend/evaluation/README.md`](backend/evaluation/REA
 Pydantic 2.10 / pydantic-settings, SQLAlchemy 2.0 (async) + asyncpg 0.30, Alembic 1.14,
 pgvector 0.5, python-jose (JWT HS256), passlib/bcrypt, python-multipart,
 PyMuPDF (PDF), python-docx (DOCX), sentence-transformers (`all-MiniLM-L6-v2`, 384-dim),
-PyTorch 2.13 + Transformers 5.16 (local DistilBERT QA), faster-whisper 1.2 /
+PyTorch and Transformers (local embedding, reranking and media models), Groq API
+(server-side generation), faster-whisper 1.2 /
 CTranslate2 4.8 / PyAV 18 / onnxruntime (STT and local TTS), piper-tts 1.3 (TTS,
 local default), gTTS 2.5 (TTS, opt-in), Pillow + torchvision (image verification).
 Testing: pytest 8.3 + pytest-asyncio + aiosqlite.
@@ -470,7 +471,7 @@ similarity is real pgvector cosine distance.
 │   ├── graph/                # models.py, service.py (traversal), evidence.py (fusion)
 │   ├── storage/              # database.py, file_store.py
 │   ├── migrations/           # Alembic env.py + versions/000..010
-│   ├── models/               # provisioned models (documind-qa/, whisper/, media-verification/)
+│   ├── models/               # provisioned optional models (whisper/, media-verification/, tts/)
 │   ├── evaluation/           # research evaluation (offline harness + experiments)
 │   ├── tests/                # pytest suite (SQLite-backed; no Postgres needed)
 │   ├── scripts/              # setup_db.py, create_test_user.py, start_server.py, ...
@@ -500,7 +501,8 @@ Paths that do **not** exist (older prompts referenced them incorrectly): `fronte
 - Python 3.11, Node.js 22 (or an LTS equivalent), and a reachable **PostgreSQL with the
   pgvector extension** for real end-to-end use.
 - The downstream model artifacts (§ model provisioning below). The test suite runs
-  without them; the QA / voice / verification **endpoints** require them.
+  without them; voice and verification endpoints require their respective assets.
+- A server-side Groq API key for answer generation.
 
 ### Backend
 
@@ -561,7 +563,8 @@ Names and purpose (values live in `backend/.env` for local dev, gitignored):
 | `JWT_ALGORITHM`, `JWT_EXPIRE_MINUTES` | Token settings |
 | `CORS_ORIGINS` | Comma-separated allowed frontend origins |
 | `UPLOAD_DIR`, `MAX_UPLOAD_SIZE_MB` | File storage path and size cap |
-| `QA_MODEL_NAME` | Local QA model directory |
+| `GROQ_API_KEY` | Server-side Groq API credential; never expose it to the frontend |
+| `ANSWER_PROVIDER`, `GROQ_MODEL` | Provider (`groq`) and configured hosted model |
 | `WHISPER_MODEL_NAME` | Local Whisper model directory |
 | `EMBEDDING_MODEL` | Local embedding directory or Hub id |
 | `TTS_ENGINE` | `local` (default, Piper) or `gtts` — no automatic fallback between them |
@@ -577,11 +580,12 @@ retrain them.
 
 | Model | Location | Notes |
 |---|---|---|
-| QA (trained DistilBERT) | `backend/models/documind-qa` | required for `/api/chat/ask` |
+| Groq | Hosted API | `GROQ_API_KEY` required for generation; no custom local QA model |
 | Whisper small (CTranslate2) | `backend/models/whisper/small` | required for `/api/voice/transcribe` |
 | Piper voice (`en_US-ljspeech-medium`) | `backend/models/tts/en_US-ljspeech-medium.onnx` | required for TTS with `TTS_ENGINE=local`; provision with `python -m piper.download_voices` |
 | Media verification (ViT) | `backend/models/media-verification` | required for `/api/verification/analyze` |
-| Embeddings (`all-MiniLM-L6-v2`) | local `backend/models/all-MiniLM-L6-v2` if present, else the HuggingFace cache | first use may download if not local |
+| Embeddings (`all-MiniLM-L6-v2`) | `backend/embeddings/assets/minilm` | Explicitly provisioned pinned checkpoint; runtime is offline |
+| Cross-encoder reranker | `backend/embeddings/assets/reranker` | Explicitly provisioned pinned checkpoint; runtime is offline |
 
 ### Migrations
 
@@ -599,37 +603,55 @@ cd backend
 
 ## 12. Docker deployment
 
-A production-style Compose stack is implemented:
+A production-style Compose stack is configured for Groq. The retired
+`documind-qa` model is not required. A fresh isolated local stack has passed the
+limited authenticated smoke flow described below; public deployment is unverified.
 
 | Service | Image / build | Host port |
 |---|---|---|
 | `db` | `pgvector/pgvector:pg16` | internal only (not published) |
+| `redis` | `redis:7-alpine` | internal only (not published) |
 | `backend` | `backend/Dockerfile` | `127.0.0.1:8000` |
 | `frontend` | `Dockerfile.frontend` (Vite → nginx) | `8080` |
 
-The backend image runs as a non-root user, applies the existing Alembic migration
-chain at startup, and validates the provisioned models before serving. QA / Whisper /
-media models are mounted read-only (`./backend/models:/app/models:ro`); the embedding
-model is pre-fetched at build time. No `.env` or secret is baked into any image.
+The backend image runs as a non-root user and is configured to apply Alembic
+migrations at startup. The image build provisions the pinned MiniLM embedding
+model and reranker; local voice and media models are mounted read-only from
+`backend/models`. Secrets must be supplied at runtime, never embedded in an
+image or exposed to the frontend. The current entrypoint requires the Whisper
+and media-verification directories at startup, even when those features are not
+being used; the Piper voice is needed for local TTS. The Docker image installs
+CPU-only PyTorch 2.13.0 and torchvision 0.28.0; it does not provide PyTorch GPU
+acceleration. The tested backend image's reported size was 4,671,971,235 bytes;
+disk usage can differ due to shared layers and build cache.
+
+Copy the root `.env.example` to `.env` without overwriting an existing file,
+and set `POSTGRES_PASSWORD`, `JWT_SECRET_KEY`, and `GROQ_API_KEY` there or in
+the server environment. Configure `CORS_ORIGINS` for the deployed origin. The
+Compose file passes the Groq key to the backend only. Keep environment files out
+of version control. For an existing installation, Compose also accepts the
+legacy `GROQ_API_URL` setting from the root `.env` or environment when
+`GROQ_API_KEY` is unset or empty. Despite its legacy name, `GROQ_API_URL` must
+contain the API key, not a URL; prefer the standard `GROQ_API_KEY` name for new
+configuration.
 
 ```bash
-# prerequisites: a repo-root .env with POSTGRES_PASSWORD and JWT_SECRET_KEY
-cp .env.example .env
-
-docker compose config
-docker compose build
-docker compose up -d
+# Read-only syntax validation; do not print the expanded config with secrets.
+docker compose config --quiet
 docker compose ps
-docker compose logs backend
-curl http://localhost:8000/api/health
 ```
 
-> **Docker runtime verification is environment-dependent and has NOT been claimed as
-> successful on the development machine, because no Docker engine is available there.**
-> The static configuration (Compose YAML, entrypoint script, `.dockerignore`, secret
-> handling, model paths) has been validated, and the host frontend build
-> (`npm run build`) passes; the container **build, startup, health and end-to-end flows
-> are unverified**. Do not treat this section as a passed runtime test.
+> **Runtime status, 2026-11-05:** A separately named local Compose project built
+> both images and started PostgreSQL, Redis, backend, and frontend with healthy
+> service checks. Migrations reached `018` on its fresh database. Registration,
+> login, and a synthetic TXT upload succeeded; the document reached `ready` with
+> one embedded chunk. A Groq request returned a supported answer with one cited
+> source. A different test question was withheld as unsupported by the verifier.
+> The test used a manually supplied existing Groq key; configure `GROQ_API_KEY`
+> for your own Compose environment. Existing DocuMind volumes were not used.
+> Real-browser E2E, voice and media workflows, public HTTPS, real user data, and
+> production load remain **UNVERIFIED**. This smoke test does not establish answer
+> accuracy or deployment readiness for those conditions.
 
 Full operator instructions, health/readiness semantics, an authenticated smoke test and
 troubleshooting are in [`runbooks/docker-runtime.md`](runbooks/docker-runtime.md).
@@ -659,10 +681,11 @@ figures in this section and in the 2026-09-30 implementation report are stale sn
 do not cite a pass count you have not produced yourself. `alembic heads` → **010 (head)**;
 `npm run build` → passes.
 
-> The SQLite suite does not exercise pgvector, the real QA model, voice, or media
+> The SQLite suite does not exercise pgvector, live Groq, voice, or media
 > verification, and it is **not** proof of an end-to-end pass. A genuine end-to-end
 > verification requires a reachable PostgreSQL + pgvector database and provisioned
-> models. Docker end-to-end verification has **not** been run (see §12).
+> models. A limited isolated Docker smoke flow has been run (see §12); it is not a
+> substitute for comprehensive end-to-end or production testing.
 >
 > `tests/integration/rag/test_real_e2e_validation.py` provisions and drops its own
 > database, so it runs only when the connection is authorized. Authorization is
@@ -689,7 +712,7 @@ load, and removed paths return 404).
 
 | Method | Path | Notes |
 |---|---|---|
-| GET | `/api/health` | service health + QA-model availability |
+| GET | `/api/health` | service health and reported component status |
 | POST | `/api/auth/login` | returns a JWT |
 | POST | `/api/auth/logout` | |
 | GET | `/api/auth/me` | current user profile |
@@ -701,8 +724,8 @@ load, and removed paths return 404).
 | POST | `/api/documents/{id}/reprocess` | re-run ingestion |
 | POST | `/api/embeddings/generate` | embed text |
 | POST | `/api/embeddings/search` | pgvector similarity search |
-| POST | `/api/chat/ask` | RAG + dual-path evidence + local QA (extractive default); `"engine": "generative"` opts into the local Flan-T5 path with `answerFormat` 5/10/15 |
-| POST | `/api/generation/answer` | additive generative answer: local Flan-T5, evidence-only prompt, deterministic verification, 5/10/15 marks |
+| POST | `/api/chat/ask` | RAG with Groq and `answerFormat` 5/10/15; the retired extractive engine returns 410 |
+| POST | `/api/generation/answer` | Groq answer from retrieved evidence with citation verification and 5/10/15 formats |
 | GET | `/api/chat/sessions` | list sessions |
 | POST | `/api/chat/sessions` | create session |
 | GET | `/api/chat/sessions/{id}/messages` | list messages |
@@ -739,8 +762,9 @@ OpenAPI docs are served by FastAPI at `/docs` when the app is running.
 - **Secrets** — supplied via environment / `backend/.env` (gitignored). No secret is
   committed, copied into a Docker image, or hard-coded. Compose requires
   `POSTGRES_PASSWORD` and `JWT_SECRET_KEY` to be provided and fails fast otherwise.
-- **Local models** — QA, Whisper, the TTS voice and media verification run locally;
-  there is no external LLM fallback. gTTS is opt-in only (`TTS_ENGINE=gtts`) and sends
+- **Model privacy** — questions and retrieved context are sent to Groq for generation;
+  Groq also supports query routing and graph extraction. Whisper, the TTS voice and
+  media verification run locally; there is no automatic LLM fallback. gTTS is opt-in only (`TTS_ENGINE=gtts`) and sends
   the answer text to Google Translate, so it is not the default. Model weights are
   read-only and never served through static routes.
 - **Upload validation** — file type, size and (for images/audio) magic-byte content
@@ -759,16 +783,16 @@ OpenAPI docs are served by FastAPI at `/docs` when the app is running.
 - **Evaluation corpus size** — the offline harness uses a small synthetic fixture; it
   is a harness validation, not a benchmark.
 - **Offline lexical baselines** — the offline variants measure reference lexical
-  retrieval, not the production embedding/pgvector pipeline or the production QA model.
-- **Local model constraints** — QA, Whisper and media verification depend on locally
-  provisioned artifacts; when absent, the affected endpoints report unavailable rather
-  than degrading to a substitute.
+  retrieval, not the production embedding/pgvector pipeline or Groq answer quality.
+- **Model constraints** — generation depends on Groq configuration and availability;
+  Whisper and media verification depend on locally provisioned artifacts.
 - **Media verification** — a model classification, not forensic proof (§5).
 - **No persisted chunk → structure mapping** — structural and semantic evidence are
   fused as separate streams by identity; no correspondence is fabricated (§4).
-- **Docker verification blocker** — no Docker engine was available on the development
-  machine, so container build/startup/health/E2E are unverified (§12).
-- **SQLite test scope** — the test suite does not exercise pgvector, the real QA model,
+- **Docker deployment verification** — an isolated authenticated smoke flow
+  passed; real-browser, public HTTPS, real-data, and production-load checks remain
+  unverified (§12).
+- **SQLite test scope** — the test suite does not exercise pgvector, live Groq,
   voice, or media verification end to end (§13).
 - **Frontend end-to-end** — the production build passes; a real-browser E2E run was not
   performed in this environment.
@@ -782,25 +806,13 @@ ingestion, chunking, embeddings, pgvector retrieval, structure graph, dual-path 
 Brain wiring, Reliability Center, insights, media verification, voice, evaluation
 framework, Docker artifacts) are **not** future work.
 
-- Verify the Docker runtime end to end on a Docker-capable host (build, startup,
-  migrations, health, authenticated smoke flows).
+- Verify the Docker deployment with a real browser, public HTTPS, the intended
+  provisioned assets, representative data, and production load.
 - Expand the evaluation corpora and measure the production dual-path pipeline, rather
   than only the offline lexical baselines.
-- Advance the **retrieval + answer-path next stage** (sentence-window retrieval, query
-  expansion, question-type routing, structure-linked chunks, and a grounded local
-  generative answer path). This is **planned only** — nothing in it is implemented or
-  authorized yet; the gated execution order, ownership and constraints are recorded in
-  [`backend/architecture/phase4f_6/NEXT_STAGE_RAG_EXECUTION_PLAN.md`](backend/architecture/phase4f_6/NEXT_STAGE_RAG_EXECUTION_PLAN.md).
-  **Implemented 2026-10-17 (partial):** a local Flan-T5-base path (`POST /api/generation/answer`,
-  or `POST /api/chat/ask` with `{"engine": "generative"}`; `backend/generation/`) grounded in
-  retrieved evidence with deterministic claim/citation verification and
-  withhold-on-unattributable behaviour. The DistilBERT extractive model remains the **default**
-  engine and the baseline. Mark depth is measured, not asserted: 10/15 marks add evidence
-  sentences with their own citations (17 / 49 / 73 mean words; key-fact recall 0.62 / 0.77 /
-  0.93, all SUPPORTED — `backend/evaluation/reports/mark_depth_2026-10-17/`). Known gaps: the
-  generator is still **below** the extractive baseline on the frozen P3 benchmark (EM 0.129 vs
-  0.157, F1 0.257 vs 0.387), it abstains on 95.2% of unanswerable rows where the baseline never
-  does, and depth is bounded by evidence breadth (`DOCUMIND_PROJECT_CONTEXT.md` §0.8).
+- Continue evaluating retrieval coverage and Groq answer quality against the frozen
+  baseline before proposing changes. Local-generator and extractive comparisons
+  are historical, not the current product configuration.
 - Add real-browser end-to-end verification for the frontend.
 
 ---

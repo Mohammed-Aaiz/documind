@@ -38,6 +38,11 @@ export type VoicePhase =
   | 'error';
 
 export interface VoiceServerAnswer {
+  answerMode?: 'original' | 'simple';
+  originalAnswer?: string;
+  simplificationStatus?: string;
+  evidenceSelection?: Record<string, unknown>;
+
   question: string;
   answer: string;
   engine: string;
@@ -144,6 +149,7 @@ export function normalizeVoiceSources(sources: unknown): ApiSource[] {
       knowledgeGraphQuote: source.knowledgeGraphQuote ?? null,
       headingPath: source.headingPath ?? null,
       section: source.section ?? null,
+      spatialRegions: source.spatialRegions ?? null,
     };
   });
 }
@@ -186,6 +192,8 @@ export class VoiceStreamClient {
     private readonly callbacks: VoiceStreamCallbacks = {},
     private readonly workspace: WorkspaceMode = 'student',
     private readonly task: WorkspaceTask = 'answer',
+    private readonly answerMode: 'original' | 'simple' = 'original',
+    private readonly documentIds: string[] | null = null,
   ) {}
 
   get phase(): VoicePhase {
@@ -253,7 +261,7 @@ export class VoiceStreamClient {
       const sdp = pc.localDescription?.sdp ?? offer.sdp ?? '';
       if (!sdp) throw new Error('The browser produced an empty SDP offer.');
 
-      const answer = await apiVoiceWebRtcOffer(this.sessionId, this.answerFormat, sdp, this.workspace, this.task);
+      const answer = await apiVoiceWebRtcOffer(this.sessionId, this.answerFormat, sdp, this.workspace, this.task, this.answerMode, this.documentIds);
       if (this.closedByUser || this.pc !== pc) return;
       await pc.setRemoteDescription({ type: 'answer', sdp: answer.sdp });
     } catch (error) {

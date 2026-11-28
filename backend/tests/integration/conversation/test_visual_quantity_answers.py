@@ -1,0 +1,167 @@
+"""Exercise authenticated visual quantity questions against stored crop evidence."""
+
+from unittest.mock import AsyncMock
+from uuid import uuid4
+
+import pytest
+from PIL import Image, ImageDraw
+
+from auth.routes import create_access_token
+from config import get_settings
+from documents.models import DocumentPageExtraction
+from generation import service as generation_service
+from orchestration import service as orchestration_service
+from tests.fixtures.graph_data import create_document_with_chunks
+
+
+@pytest.fixture
+async def visual_chat(client, create_test_user, monkeypatch):
+    owner = await create_test_user(email=f"visual-quantity-{uuid4().hex}@example.com")
+    headers = {"Authorization": f"Bearer {create_access_token(str(owner.id))}"}
+    session = await client.post("/api/chat/sessions", json={"workspace": "student"}, headers=headers)
+    assert session.status_code == 201
+
+    # Nearby document prose can contain a different number for the same item.
+    # The image-specific route must neither consult it nor call a hosted model.
+    text_retrieval = AsyncMock(side_effect=AssertionError("Unexpected text retrieval"))
+    monkeypatch.setattr(generation_service, "retrieve_evidence", text_retrieval)
+
+    async def hosted_generation(*args, **kwargs):
+        pytest.fail("Image quantity answers must not call the hosted provider")
+        yield
+
+    monkeypatch.setattr(orchestration_service, "stream_answer", hosted_generation)
+
+    async def ask(question, *documents, mode="original"):
+        response = await client.post(
+            f"/api/conversation/{session.json()['id']}/messages",
+            headers=headers,
+            json={"question": question, "answerMode": mode, "documentIds": [str(doc.id) for doc in documents]},
+        )
+        assert response.status_code == 200, response.text
+        text_retrieval.assert_not_awaited()
+        return response.json()
+
+    return owner, ask
+
+
+def _ocr_inventory(bolts):
+    rows = [
+        ("Item", "Quantity", "Price"),
+        ("Hex bolts", f"{bolts} pcs", "99"),
+        ("Spring washers", "18 pcs", "88"),
+        ("Lock nuts", "-5 pcs", "77"),
+        ("Lubricant", "2.5 mL", "66"),
+    ]
+    return [
+        {"text": text, "bbox": [x, y, x + width, y + .06], "confidence": .99}
+        for row, y in zip(rows, (.10, .24, .38, .52, .66))
+        for text, x, width in zip(row, (.08, .48, .77), (.24, .13, .12))
+    ]
+
+
+async def _source(db, user_id, name, *, ocr, page=1, path=None):
+    document, _ = await create_document_with_chunks(
+        db, user_id, name=name,
+        chunks=[] if path else [{"content": "Old stock has 99 hex bolts.", "page": page}],
+    )
+    if path:
+        document.file_type = path.suffix.lstrip(".")
+        document.stored_path = str(path)
+        document.status = "partial"
+        document.embedding_status = "not_applicable"
+    db.add(DocumentPageExtraction(
+        document_id=document.id, page_number=page, method="none" if path else "native",
+        spatial_layout={"method": "raster-image-ocr" if path else "native", "regions": [
+            {"id": "figure-1", "kind": "figure", "bbox": [0, 0, 1, 1], "ocr_regions": ocr},
+            {"id": "caption-1", "kind": "text", "bbox": [0, .9, .5, 1],
+             "text": "Figure 1. Inventory sample.", "caption_for": "figure-1"},
+        ]},
+    ))
+    await db.flush()
+    return document
+
+
+@pytest.mark.asyncio
+async def test_image_quantity_pairs_rows_and_ignores_adjacent_prose(visual_chat, db_session):
+    owner, ask = visual_chat
+    source = await _source(db_session, owner.id, "stock.pdf", ocr=_ocr_inventory(24), page=60)
+    db_session.add_all([
+        DocumentPageExtraction(
+            document_id=source.id, page_number=page, method="native",
+            spatial_layout={"method": "native", "regions": [
+                {"id": "text", "kind": "text", "bbox": [0, 0, 1, .1], "text": "Warehouse notes"},
+            ]},
+        )
+        for page in range(1, 60)
+    ])
+    await db_session.commit()
+
+    for question, expected in (
+        ("What is the quantity of hex bolts in the image?", "24 pcs"),
+        ("How many spring washers are listed in Figure 1?", "18 pcs"),
+        ("What is the quantity of lock nuts in the image?", "-5 pcs"),
+        ("What amount of lubricant does the image show?", "2.5 mL"),
+    ):
+        result = await ask(question, source)
+        assert not result["abstained"]
+        assert expected in result["answer"]
+        assert "99" not in result["answer"]
+        assert result["evidenceSelection"]["answerStatus"] == "visual_quantity_answer"
+        assert result["evidenceSelection"]["visualQuantityMethod"] == "image_ocr"
+        evidence, = result["sources"]
+        assert evidence["documentId"] == str(source.id) and evidence["page"] == 60
+        assert evidence["spatialRegions"][0]["id"] == "figure-1"
+
+    missing = await ask("How many rivets are listed in the image?", source)
+    assert missing["abstained"] and not missing["sources"]
+    assert missing["evidenceSelection"]["answerStatus"] == "insufficient_visual_quantity"
+
+
+@pytest.mark.asyncio
+async def test_quantity_uses_only_selected_owned_figures_and_declines_ambiguity(
+    visual_chat, db_session, create_test_user,
+):
+    owner, ask = visual_chat
+    other = await create_test_user(email="visual-quantity-other@example.com")
+    first = await _source(db_session, owner.id, "first.pdf", ocr=_ocr_inventory(24))
+    second = await _source(db_session, owner.id, "second.pdf", ocr=_ocr_inventory(42))
+    foreign = await _source(db_session, other.id, "foreign.pdf", ocr=_ocr_inventory(666))
+    await db_session.commit()
+
+    question = "How many hex bolts are shown in the picture?"
+    scoped = await ask(question, first, foreign)
+    assert "24 pcs" in scoped["answer"]
+    assert [source["documentId"] for source in scoped["sources"]] == [str(first.id)]
+    assert (await ask(question, foreign))["abstained"]
+    ambiguous = await ask(question, first, second)
+    assert ambiguous["abstained"] and not ambiguous["sources"]
+    assert ambiguous["evidenceSelection"]["visualQuantityReason"] == "multiple_images"
+
+
+@pytest.mark.asyncio
+async def test_counts_separated_marks_and_returns_their_boxes(visual_chat, db_session, monkeypatch, tmp_path):
+    owner, ask = visual_chat
+    monkeypatch.setattr(get_settings(), "upload_dir", str(tmp_path))
+    owner_dir = tmp_path / str(owner.id)
+    owner_dir.mkdir()
+    path = owner_dir / "marks.png"
+    with Image.new("RGB", (480, 300), "white") as image:
+        draw = ImageDraw.Draw(image)
+        for x, y in ((70, 60), (210, 60), (350, 60), (70, 190), (210, 190)):
+            draw.ellipse((x, y, x + 36, y + 36), fill="black")
+        image.save(path)
+    source = await _source(db_session, owner.id, path.name, path=path, ocr=[
+        {"text": ":", "bbox": [.01, .01, .99, .99],
+         "reading_bbox": [.01, .01, .99, .99], "confidence": .93},
+    ])
+    await db_session.commit()
+
+    result = await ask("How many items are shown in the image?", source, mode="simple")
+    assert not result["abstained"]
+    assert "5 visibly separate items" in result["answer"]
+    assert result["evidenceSelection"]["visualQuantityMethod"] == "visible_object_count"
+    evidence, = result["sources"]
+    region, = evidence["spatialRegions"]
+    assert len(region["itemBoxes"]) == 5
+    assert region["itemBoxCoordinates"] == "normalized-in-crop"

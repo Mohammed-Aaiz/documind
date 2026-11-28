@@ -22,6 +22,10 @@ def test_region_selection_keeps_measured_boxes_and_caption_link():
     assert regions[0]["bbox"] == [.1, .1, .9, .5]
     assert regions[1]["caption_for"] == "figure"
     assert regions[1]["text"] == "Figure 1. Calibration reference rig"
+    diagram = select_spatial_regions(layout(), "Explain calibration with a diagram")
+    figure = next(region for region in diagram if region["id"] == "figure")
+    assert figure["association"] == "caption"
+    assert figure["associatedText"] == regions[1]["text"]
 
 
 def test_invalid_boxes_are_dropped_and_selection_is_capped():
@@ -44,6 +48,43 @@ def test_diagram_request_retains_observed_figure_amid_relevant_text():
     selected = select_spatial_regions({"regions": regions}, "Explain wind turbine with diagram")
     assert len(selected) <= 4
     assert any(item["id"] == "figure-1" for item in selected)
+
+
+def test_matching_caption_wins_when_only_one_figure_fits():
+    data = {"regions": [
+        {"id": "steam", "kind": "figure", "bbox": [.1, .1, .8, .3], "reading_order": 0},
+        {"id": "steam-caption", "kind": "text", "bbox": [.1, .31, .8, .35], "text": "Steam turbine", "caption_for": "steam", "reading_order": 1},
+        {"id": "wind", "kind": "figure", "bbox": [.1, .5, .8, .7], "reading_order": 2},
+        {"id": "wind-caption", "kind": "text", "bbox": [.1, .71, .8, .75], "text": "Wind turbine", "caption_for": "wind", "reading_order": 3},
+    ]}
+    regions = select_spatial_regions(data, "Explain wind turbine with a diagram", limit=1)
+    assert [region["id"] for region in regions] == ["wind"]
+
+
+@pytest.mark.parametrize(
+    ("right", "working_title", "linked"),
+    [
+        (.8, "Working of HAWT", True),
+        (.8, "Working of VAWT", False),
+        (.18, "Working of HAWT", False),
+    ],
+)
+def test_uncaptioned_diagram_requires_a_matching_subtype_on_both_sides(right, working_title, linked):
+    introduction = "Horizontal Axis Wind Turbines (HAWT) use a rotor on a horizontal shaft."
+    data = {"regions": [
+        {"id": "intro", "kind": "text", "bbox": [.1, .21, .8, .27], "text": introduction},
+        {"id": "rotor", "kind": "figure", "bbox": [.27, .281, .73, .66]},
+        {"id": "working", "kind": "heading", "bbox": [.1, .672, right, .69], "text": working_title},
+    ]}
+    regions = select_spatial_regions(data, "Explain wind energy with a neat diagram")
+    figure = next(item for item in regions if item["id"] == "rotor")
+    assert figure["bbox"] == [.27, .281, .73, .66]
+    if linked:
+        assert figure["association"] == "adjacent_text"
+        assert figure["associatedText"] == introduction
+    else:
+        assert "association" not in figure
+        assert "associatedText" not in figure
 
 
 @pytest.mark.asyncio

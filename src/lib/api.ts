@@ -7,7 +7,7 @@
  * - Throws on non-OK responses so callers can handle errors.
  */
 
-import type { WorkspaceMode, WorkspaceTask } from '../types';
+import type { ReliabilityQueryData, WorkspaceMode, WorkspaceTask } from '../types';
 
 const API_BASE = (import.meta.env.VITE_API_BASE_URL ?? '').replace(/\/+$/, '');
 
@@ -62,6 +62,7 @@ async function apiFetch<T>(
   });
 
   const body = res.status === 204 ? null : await res.json().catch(() => null);
+  options.signal?.throwIfAborted();
 
   if (!res.ok) {
     checkSession(res.status, token);
@@ -203,8 +204,8 @@ export async function apiUploadDocument(file: File): Promise<ApiDocument> {
   return body as ApiDocument;
 }
 
-export async function apiListDocuments(): Promise<ApiDocument[]> {
-  const res = await apiFetch<ApiDocumentList>('/api/documents');
+export async function apiListDocuments(signal?: AbortSignal): Promise<ApiDocument[]> {
+  const res = await apiFetch<ApiDocumentList>('/api/documents', { signal });
   return res.documents;
 }
 
@@ -374,6 +375,20 @@ export interface ApiSource {
   knowledgeGraphHops?: number | null;
   knowledgeGraphPredicate?: string | null;
   knowledgeGraphQuote?: string | null;
+  spatialRegions?: Array<{ id: string; kind: string; text?: string | null }> | null;
+}
+
+/** Fetch an authenticated crop of a recorded figure in an owned PDF. */
+export async function apiGetSourceFigure(documentId: string, page: number, regionId: string, signal?: AbortSignal): Promise<Blob> {
+  const token = getToken();
+  const headers: Record<string, string> = {};
+  if (token) headers.Authorization = `Bearer ${token}`;
+  const res = await fetch(`${API_BASE}/api/documents/${encodeURIComponent(documentId)}/pages/${page}/figures/${encodeURIComponent(regionId)}`, { headers, signal });
+  if (!res.ok) {
+    checkSession(res.status, token);
+    throw new ApiError('Source figure is unavailable.', res.status);
+  }
+  return res.blob();
 }
 
 export interface ApiReliabilityEvidence {
@@ -584,88 +599,8 @@ export async function apiSynthesizeSpeech(
 // Reliability API
 // ---------------------------------------------------------------------------
 
-export interface ApiReliabilitySourceRef {
-  id: string;
-  documentId: string;
-  documentName: string;
-  content: string;
-  relevanceScore: number;
-  page: number | null;
-  status: 'VERIFIED' | 'MARGINAL' | 'UNRESOLVED';
-  retrievalPath?: 'semantic' | 'structural' | 'hybrid' | null;
-  fusionScore?: number | null;
-  structuralHops?: number | null;
-  /**
-   * Which persisted record backs this source: `chunk` (a `document_chunks`
-   * row), `structure_element` (a `document_structure_elements` row reached by
-   * the element-level structural stream) or `table_row` (a `document_table_rows`
-   * row supplied by the query-gated compact table-evidence band). Absent/null
-   * means the backend did not report it — never that a row was retrieved.
-   */
-  evidenceKind?: 'chunk' | 'structure_element' | 'table_row' | null;
-  /**
-   * Nearest ancestor heading text, reported when the source recorded one at
-   * ingestion. Null for legacy chunks — rendered as not-recorded, never
-   * invented.
-   */
-  section?: string | null;
-  /** Parser element type (`section`, `paragraph`, `table`, ...), reported when recorded. */
-  elementType?: string | null;
-  /**
-   * Table-row provenance (`evidenceKind === 'table_row'` only): the exact
-   * persisted aggregate table structure element id. Absent/null for every
-   * other evidence kind.
-   */
-  tableElementId?: string | null;
-  /** Exact persisted 0-based row index (header row is 0). Table rows only. */
-  rowIndex?: number | null;
-  /** Whether the row's persisted content embeds the header row. Table rows only. */
-  headerRepeated?: boolean | null;
-}
-
-export interface ApiReliabilityQueryData {
-  question: string;
-  answer: string;
-  qaConfidence: number;
-  retrievalScore: number;
-  avgRetrievalScore: number;
-  sourceCount: number;
-  uniqueDocuments: number;
-  factualGrounded: boolean;
-  insufficientContext: boolean;
-  sources: ApiReliabilitySourceRef[];
-  semanticSourceCount?: number;
-  structuralSourceCount?: number;
-  hybridSourceCount?: number;
-  structuralHopMax?: number;
-  pathAgreement?: boolean;
-  /**
-   * Of the structural sources, how many are element-level
-   * (`evidenceKind === 'structure_element'`). Backend-computed from the
-   * persisted per-source provenance of this query.
-   */
-  structuralElementSourceCount?: number;
-  /**
-   * Of the structural sources, how many are compact table rows
-   * (`evidenceKind === 'table_row'`). Backend-computed; keeps the chunk-level
-   * structural remainder honest.
-   */
-  tableRowSourceCount?: number;
-  /** Generative-path metadata; null/absent means the extractive baseline ran. */
-  generation?: {
-    engine: 'generative';
-    model: string;
-    answerFormat: string;
-    marks: number;
-    latencyMs: number;
-    abstained: boolean;
-    verification: ApiGenerationVerification;
-    warnings: string[];
-  } | null;
-}
-
-export async function apiGetLastQueryReliability(): Promise<ApiReliabilityQueryData> {
-  return apiFetch<ApiReliabilityQueryData>('/api/reliability/last-query');
+export async function apiGetLastQueryReliability(signal?: AbortSignal): Promise<ReliabilityQueryData> {
+  return apiFetch<ReliabilityQueryData>('/api/reliability/last-query', { signal });
 }
 
 // ---------------------------------------------------------------------------
@@ -684,8 +619,8 @@ export interface ApiSessionList {
   sessions: ApiSession[];
 }
 
-export async function apiListSessions(workspace: WorkspaceMode = 'student'): Promise<ApiSession[]> {
-  const res = await apiFetch<ApiSessionList>(`/api/chat/sessions?workspace=${workspace}`);
+export async function apiListSessions(workspace: WorkspaceMode = 'student', signal?: AbortSignal): Promise<ApiSession[]> {
+  const res = await apiFetch<ApiSessionList>(`/api/chat/sessions?workspace=${workspace}`, { signal });
   return res.sessions.map((session) => ({ ...session, preview: session.preview ?? session.title ?? '', workspace: session.workspace ?? 'student' }));
 }
 
@@ -802,6 +737,7 @@ function mediaErrorMessage(body: unknown, status: number): string {
  */
 export async function apiAnalyzeMedia(
   file: File,
+  signal?: AbortSignal,
 ): Promise<ApiMediaVerificationResult> {
   const token = getToken();
   const formData = new FormData();
@@ -816,9 +752,11 @@ export async function apiAnalyzeMedia(
     method: 'POST',
     headers,
     body: formData,
+    signal,
   });
 
   const body = await res.json().catch(() => null);
+  signal?.throwIfAborted();
   if (!res.ok) {
     checkSession(res.status, token);
     throw new ApiError(mediaErrorMessage(body, res.status), res.status);
@@ -844,6 +782,11 @@ export interface ApiConversationTurn {
   metadata?: {
     sources?: ApiSource[]; verification?: ApiGenerationVerification; engine?: string;
     model?: string; marks?: number; warnings?: string[]; insufficientContext?: boolean;
+  answerMode?: 'original' | 'simple';
+  originalAnswer?: string;
+  simplificationStatus?: string;
+  evidenceSelection?: Record<string, unknown>;
+
   } | null;
 }
 
@@ -855,6 +798,11 @@ export interface ApiConversationHistory {
 }
 
 export interface ApiConversationAnswer {
+  answerMode?: 'original' | 'simple';
+  originalAnswer?: string;
+  simplificationStatus?: string;
+  evidenceSelection?: Record<string, unknown>;
+
   sessionId: string;
   question: string;
   answer: string;
@@ -896,9 +844,11 @@ export interface ApiConversationAnswer {
 export async function apiGetConversation(
   sessionId: string,
   workspace: WorkspaceMode = 'student',
+  signal?: AbortSignal,
 ): Promise<ApiConversationHistory> {
   return apiFetch<ApiConversationHistory>(
     `/api/conversation/${encodeURIComponent(sessionId)}?workspace=${workspace}`,
+    { signal },
   );
 }
 
@@ -909,12 +859,14 @@ export async function apiAskConversation(
   topK: number = 5,
   workspace: WorkspaceMode = 'student',
   task: WorkspaceTask = 'answer',
+  answerMode: 'original' | 'simple' = 'original',
+  documentIds: string[] | null = null,
 ): Promise<ApiConversationAnswer> {
   return apiFetch<ApiConversationAnswer>(
     `/api/conversation/${encodeURIComponent(sessionId)}/messages`,
     {
       method: 'POST',
-      body: JSON.stringify({ question, answerFormat, topK, workspace, task }),
+      body: JSON.stringify({ question, answerFormat, topK, workspace, task, answerMode, documentIds }),
     },
   );
 }
@@ -962,10 +914,12 @@ export async function apiVoiceWebRtcOffer(
   sdp: string,
   workspace: WorkspaceMode = 'student',
   task: WorkspaceTask = 'answer',
+  answerMode: 'original' | 'simple' = 'original',
+  documentIds: string[] | null = null,
 ): Promise<ApiVoiceOfferAnswer> {
   return apiFetch<ApiVoiceOfferAnswer>('/api/voice/webrtc/offer', {
     method: 'POST',
-    body: JSON.stringify({ sdp, type: 'offer', sessionId, answerFormat, workspace, task }),
+    body: JSON.stringify({ sdp, type: 'offer', sessionId, answerFormat, workspace, task, answerMode, documentIds }),
   });
 }
 
@@ -978,7 +932,7 @@ export interface ApiConversationStatus {
   memory?: { backend?: string };
 }
 
-export const apiConversationStatus = () => apiFetch<ApiConversationStatus>('/api/conversation/status');
+export const apiConversationStatus = (signal?: AbortSignal) => apiFetch<ApiConversationStatus>('/api/conversation/status', { signal });
 
 export async function apiDeleteSession(sessionId: string, workspace: WorkspaceMode): Promise<void> {
   await apiFetch(`/api/chat/sessions/${encodeURIComponent(sessionId)}?workspace=${workspace}`, { method: 'DELETE' });
@@ -987,7 +941,7 @@ export async function apiDeleteSession(sessionId: string, workspace: WorkspaceMo
 /** Parse SSE incrementally; a draft is never mistaken for a completed answer. */
 export async function apiStreamConversation(
   sessionId: string,
-  input: { question: string; workspace: WorkspaceMode; task: WorkspaceTask; answerFormat: '5' | '10' | '15'; topK?: number },
+  input: { question: string; workspace: WorkspaceMode; task: WorkspaceTask; answerFormat: '5' | '10' | '15'; answerMode?: 'original' | 'simple'; documentIds?: string[] | null; topK?: number },
   onDelta: (text: string) => void,
   signal: AbortSignal,
 ): Promise<ApiConversationAnswer> {

@@ -15,6 +15,17 @@ def test_duplicate_evidence_keeps_all_source_citations():
     assert "[1]" in answer and "[2]" in answer
 
 
+def test_different_signed_values_are_not_deduplicated():
+    negative = "The sensor operating temperature is -5 degrees Celsius."
+    positive = "The sensor operating temperature is 5 degrees Celsius."
+    answer = _build_extractive_fallback(
+        "Explain sensor operating temperature", [EvidenceBlock(1, negative), EvidenceBlock(2, positive)], 10
+    )
+    claims = split_claims(answer)
+    assert any(negative == strip_citations(claim).lstrip("- ") and extract_citations(claim) == [1] for claim in claims)
+    assert any(positive == strip_citations(claim).lstrip("- ") and extract_citations(claim) == [2] for claim in claims)
+
+
 def test_named_entity_remains_the_focus_after_an_instruction_word():
     unrelated = "The calibration procedure involves checking measurements with the reference rig."
     relevant = "The Kestrel frame is calibrated against a stable geometric reference rig."

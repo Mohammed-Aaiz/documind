@@ -67,79 +67,9 @@ async def generate_answer(
     current_user: CurrentUser,
     db: AsyncSession = Depends(get_db),
 ):
-    """Answer a question using Groq and the shared evidence retrieval pipeline."""
-    question = body.question.strip()
-    if not question:
-        raise HTTPException(status_code=400, detail="Question cannot be empty")
-    if len(question) > MAX_QUESTION_CHARS:
-        raise HTTPException(
-            status_code=400,
-            detail=f"Question exceeds {MAX_QUESTION_CHARS} characters",
-        )
-
-    try:
-        answer_format = AnswerFormat.coerce(body.answerFormat)
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-    user_id = str(current_user.id)
-
-    # Share the retrieval and provider infrastructure with workspace chat.
-    try:
-        chunks, result = await run_generation(
-            db, user_id, question, body.topK, answer_format
-        )
-    except GenerationUnavailableError as exc:
-        status = provider_status()
-        raise HTTPException(
-            status_code=503,
-            detail={
-                "error": "The Groq answer provider is unavailable",
-                "message": str(exc),
-                "model": status.get("model"),
-            },
-        ) from exc
-
-    verification = GenerationVerification(**result.verification)
-
-    sources = [
-        SourceOut(
-            chunkId=chunk.chunk_id,
-            content=chunk.content,
-            score=round(max(0.0, float(getattr(chunk, "score", 0.0) or 0.0)), 4),
-            documentId=chunk.document_id,
-            documentName=chunk.document_name,
-            page=chunk.page,
-            headingPath=list(chunk.heading_path) if chunk.heading_path else None,
-            section=chunk.section,
-            elementType=chunk.element_type,
-            tokenCount=chunk.token_count,
-            chunkerVersion=chunk.chunker_version,
-            retrievalPath=chunk.retrieval_path,
-            fusionScore=chunk.fusion_score,
-            structuralHops=chunk.structural_hops,
-            evidenceKind=chunk.evidence_kind,
-            tableElementId=chunk.table_element_id,
-            rowIndex=chunk.row_index,
-            headerRepeated=chunk.header_repeated,
-        )
-        for chunk in chunks
-    ]
-
-    pipeline_version = "generative-dual-path-v1" if dual_path_enabled() else "generative-semantic-v1"
-    await persist_generation(db, user_id, question, chunks, result, answer_format)
-
-    return GenerateResponse(
-        answer=result.answer,
-        model=result.model,
-        answerFormat=answer_format.value,
-        marks=result.marks,
-        latencyMs=result.latency_ms,
-        abstained=result.abstained,
-        insufficientContext=result.insufficient_context,
-        question=question,
-        sources=sources,
-        verification=verification,
-        warnings=result.warnings,
-        pipelineVersion=pipeline_version,
-    )
+    """Retired unrestricted generation endpoint; use the source answer contract."""
+    raise HTTPException(status_code=410, detail={
+        "error": "This generation endpoint has been retired by the source-preserving redesign.",
+        "replacement": "/api/chat/ask",
+        "answerMode": "Use original for source excerpts or simple for constrained simplification.",
+    })

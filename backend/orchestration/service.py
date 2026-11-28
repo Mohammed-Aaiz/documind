@@ -28,7 +28,7 @@ from generation.verification import content_tokens, split_sentences
 from orchestration.followup import resolve_followup
 from session.store import ConversationMessage
 
-PIPELINE_VERSION = "visual-spatial-dual-path-v3"
+PIPELINE_VERSION = "source-preserving-depth-v1"
 _CITATION = re.compile(r"\[(\d+)\]")
 
 
@@ -128,7 +128,7 @@ def _build_extractive_fallback(question: str, blocks: list[EvidenceBlock], marks
         # Citations differ between sources even when the quoted sentence is
         # identical. Deduplicate the text, while keeping each source reference.
         sentence_text = _CITATION.sub("", excerpt)
-        fingerprint = re.sub(r"\W+", " ", sentence_text.casefold()).strip()
+        fingerprint = re.sub(r"\s+", " ", sentence_text).strip()
         if fingerprint in seen:
             index = seen[fingerprint]
             citation = _CITATION.search(excerpt)
@@ -187,6 +187,10 @@ class ConversationAnswer:
     first_token_ms: int | None = None
     hosted: bool = False
     timings: dict = field(default_factory=dict)
+    answer_mode: str = "original"
+    original_answer: str = ""
+    simplification_status: str = "not_requested"
+    evidence_selection: dict = field(default_factory=dict)
 
 
 async def require_session(db: Any, user_id: str, session_id: str, workspace: str = "student", *, lock: bool = False) -> ChatSession:
@@ -251,12 +255,18 @@ def source_payload(chunk: Any) -> dict:
 
 async def stream_with_memory(db: Any, *, user_id: str, session_id: str, question: str,
                              top_k: int = 5, answer_format: AnswerFormat | str | int | None = None,
-                             workspace: str = "student", task: str = "answer") -> AsyncIterator[dict]:
+                             workspace: str = "student", task: str = "answer",
+                             answer_mode: str = "original", document_ids: list[str] | None = None) -> AsyncIterator[dict]:
     """Events: meta, provisional delta, final (ConversationAnswer). Errors propagate."""
     from config import get_settings
     from generation.service import retrieve_evidence, verified_supported_claims
-    from generation.verification import verify_with_mode
+    from generation.diagnostic_capture import enabled, record, sources as diagnostic_sources
+    from generation.visual_quantities import (
+        has_text_quantity, quantity_request, resolve_visual_quantity, unavailable_visual_quantity,
+    )
 
+    if answer_mode not in ("original", "simple"):
+        raise ValueError("answerMode must be original or simple.")
     started = time.perf_counter()
     workspace, task = validate_intent(workspace, task)
     question = question.strip()
@@ -270,21 +280,55 @@ async def stream_with_memory(db: Any, *, user_id: str, session_id: str, question
     history = await _read_history(db, session_id, int(settings.conversation_history_limit))
     history_data = [m.as_dict() for m in history]
     query, resolved = resolve_followup(question, history_data)
+    if enabled():
+        record("request", question=question, retrieval_query=query, followup_resolved=resolved,
+               history=history_data, session_id=session_id, workspace=workspace, task=task,
+               marks=fmt.marks, top_k=top_k)
     student_answer = workspace == "student" and task in ("answer", "explain")
     diagram_requested = student_answer and asks_for_diagram(question)
-    status = provider_status(settings)
+    visual_request = quantity_request(question)
+    status = ({"provider": "source", "model": "source-assembly-v1", "hosted": False}
+              if answer_mode == "original" or (visual_request and visual_request.explicit) else provider_status(settings))
     yield {"event": "meta", "data": {"provider": status["provider"], "model": status["model"],
         "hosted": status["hosted"], "fallbackConfigured": status.get("fallbackConfigured", False),
         "workspace": workspace, "provisional": True}}
     retrieval_started = time.perf_counter()
-    chunks = await retrieve_evidence(db, user_id, query, top_k=top_k,
-                                    answer_format=fmt if workspace == "student" else AnswerFormat.FIFTEEN,
-                                    query_routing=True)
-    graph_rag_status = getattr(chunks, "knowledge_graph_status", "not_reported")
-    routing = getattr(chunks, "routing", {})
-    spatial_status = getattr(chunks, "spatial_status", "not_reported")
+    visual_answer = None
+    if visual_request is not None:
+        try:
+            async with db.begin_nested():
+                visual_answer = await resolve_visual_quantity(db, user_id, document_ids, settings, visual_request)
+        except DBAPIError:
+            if visual_request.explicit:
+                visual_answer = unavailable_visual_quantity("unavailable")
+    if visual_answer is None:
+        chunks = await retrieve_evidence(db, user_id, query, top_k=top_k,
+                                        answer_format=fmt if workspace == "student" else AnswerFormat.FIFTEEN,
+                                        query_routing=True, allow_router_model=False,
+                                        **({"document_ids": document_ids} if document_ids is not None else {}))
+        graph_rag_status = getattr(chunks, "knowledge_graph_status", "not_reported")
+        routing = getattr(chunks, "routing", {})
+        spatial_status = getattr(chunks, "spatial_status", "not_reported")
+        if visual_request and visual_request.targets and document_ids and not has_text_quantity(chunks, visual_request):
+            try:
+                async with db.begin_nested():
+                    visual_answer = await resolve_visual_quantity(
+                        db, user_id, document_ids, settings, visual_request, pdf_fallback=True,
+                    )
+            except DBAPIError:
+                pass
+    if visual_answer is not None:
+        chunks = []
+        graph_rag_status = "not_requested"
+        routing = {"path": "visual_quantity", "source": "local-rules", "hosted": False, "latencyMs": 0}
+        spatial_status = "available" if visual_answer.sources else "not_recorded"
     learned_visual = False
-    chunks, rerank = select_evidence(query, chunks, diversify=workspace == "research")
+    # Topic retrieval already ranks seeds and preserves expanded source order.
+    # Do not prune children again with generation-oriented selection.
+    chunks = list(chunks)
+    rerank = {"signal": "source-topic-order", "applied": False, "scored": 0}
+    if enabled():
+        record("selection", selected=diagnostic_sources(chunks), selection=rerank, routing=routing)
     if routing.get("reranker"):
         rerank = {**rerank, **routing["reranker"], "selectionSignal": rerank["signal"],
                   "applied": routing["reranker"]["status"] == "ready",
@@ -301,113 +345,94 @@ async def stream_with_memory(db: Any, *, user_id: str, session_id: str, question
     verification = {"verified": False, "method": "lexical-attribution", "citationReferencesValid": False,
                     "note": "Lexical checks do not establish factual correctness or academic completeness."}
     finish_reason = ""
-    if chunks:
-        context_tokens = int(getattr(settings, "groq_context_tokens", 8192))
-        prepared = prepare_prompt(question, chunks, history_data, workspace=workspace, task=task,
-                                  answer_format=fmt, context_tokens=context_tokens)
-        sources, blocks = prepared.sources, prepared.blocks
-        learned_visual = any(getattr(chunk, "evidence_kind", "") == "visual_patch" for chunk in sources)
-        warnings.extend(prepared.warnings)
-        graph_source_count = sum(
-            1 for source in sources if getattr(source, "knowledge_graph_path", None)
-        )
-        if graph_source_count:
-            graph_rag_status = "used"
-        elif graph_rag_status == "retrieved":
-            graph_rag_status = "retrieved_not_in_prompt"
-        if not blocks:
-            abstained = True
-            warnings.append("No usable evidence fits the configured context window.")
-        else:
-            extractive_fallback = False
+    original_answer = ""
+    simplification_status = "no_evidence" if answer_mode == "simple" else "not_requested"
+    evidence_selection = {"documentIds": document_ids, "documentScope": "all_owned" if document_ids is None else "selected"}
+    if visual_answer is not None:
+        answer = original_answer = visual_answer.answer
+        sources = visual_answer.sources
+        evidence_selection.update(visual_answer.selection)
+        warnings.extend(visual_answer.warnings)
+        abstained = not answer
+        provider_used, model, hosted_used = "source", "visual-quantity-v1", False
+        if answer:
+            simplification_status = "not_needed" if answer_mode == "simple" else "not_requested"
+            verification = {"verified": True, "method": evidence_selection["visualQuantityMethod"],
+                            "citationReferencesValid": True,
+                            "note": "Local image measurements are based on the cited source crop."}
+    elif chunks:
+        from generation.simplification import check_simplification, simplification_messages
+        from generation.source_answers import assemble_source_answer
+        assembled = assemble_source_answer(query, chunks, fmt.marks if workspace == "student" else 15)
+        sources, blocks = assembled.sources, assembled.blocks
+        learned_visual = any(getattr(source, "evidence_kind", "") == "visual_patch" for source in sources)
+        original_answer = answer = assembled.answer
+        evidence_selection = {**assembled.selection, **evidence_selection}
+        if enabled():
+            record("source_selection", answer_mode=answer_mode, selection=evidence_selection,
+                   sources=diagnostic_sources(sources), blocks=diagnostic_sources(blocks))
+        warnings.extend(assembled.warnings)
+        abstained = not answer
+        provider_used, model, hosted_used = "source", "source-assembly-v1", False
+        verification = {"verified": bool(answer), "method": "stored-source-spans",
+                        "citationReferencesValid": bool(answer),
+                        "note": "Text matches stored source spans or extracted headings; this does not establish OCR fidelity or complete coverage."}
+        if answer_mode == "simple" and answer:
+            draft = ""
+            simplification_status = "unavailable"
+            rewrite_max_tokens = 1024
+            simple_messages = simplification_messages(
+                query, fmt.marks if workspace == "student" else 15,
+                assembled.selection["answerWordTarget"], assembled.selection["units"],
+            )
+            if enabled():
+                record("model_context", messages=simple_messages, blocks=diagnostic_sources(blocks),
+                       sources=diagnostic_sources(sources), max_tokens=rewrite_max_tokens, warnings=warnings)
             try:
-                async for delta in stream_answer(prepared.messages, max_tokens=prepared.max_tokens, settings=settings):
-                    model = delta.model or model
-                    provider_used = getattr(delta, "provider", "") or provider_used
-                    hosted_used = provider_used == "groq"
-                    fallback_used = bool(getattr(delta, "fallback_used", False))
+                async for delta in stream_answer(simple_messages, max_tokens=rewrite_max_tokens,
+                                                 settings=settings, json_mode=True, purpose="simplification"):
+                    hosted_used = True
                     if delta.text:
-                        if first_token_ms is None:
-                            first_token_ms = int((time.perf_counter() - started) * 1000)
-                        answer += delta.text
+                        draft += delta.text
                     if delta.done:
                         finish_reason = delta.finish_reason
-            except GenerationUnavailableError as exc:
-                hosted_used = bool(getattr(exc, "hosted_attempted", hosted_used))
-                fallback = _build_extractive_fallback(query, blocks, fmt.marks)
-                if not fallback:
-                    raise
-                answer = fallback
-                model = "extractive-evidence-fallback"
-                extractive_fallback = True
-                warnings.append("The configured answer model was unavailable; exact relevant excerpts from the retrieved sources are shown instead.")
-            answer = answer.strip()
-            if student_answer and not extractive_fallback:
-                answer, gap_notes = extract_student_evidence_gaps(answer, question)
-                warnings.extend(gap_notes)
-            if diagram_requested:
-                answer, kept_diagrams, omitted_diagrams = filter_text_diagrams(
-                    answer, blocks, question=question
+                if enabled():
+                    record("provider_draft", status="complete", text=draft, finish_reason=finish_reason, model=status["model"])
+                simplified = check_simplification(
+                    draft if finish_reason not in ("length", "max_tokens") else "",
+                    assembled.selection["units"],
                 )
-                if omitted_diagrams:
-                    warnings.append(
-                        f"{omitted_diagrams} diagram figure(s) were omitted because they were malformed, "
-                        "uncited, or unsupported by the supplied evidence."
-                    )
-            abstained = not extractive_fallback and "INSUFFICIENT_EVIDENCE" in answer.upper()
-            citations = {int(match) for match in _CITATION.findall(answer)}
-            valid_citations = bool(citations) and citations <= {block.index for block in blocks}
-            if not extractive_fallback and (abstained or not valid_citations):
-                fallback = _build_extractive_fallback(query, blocks, fmt.marks)
-                if fallback:
-                    answer = fallback
-                    abstained = False
-                    extractive_fallback = True
-                    model = "extractive-evidence-fallback"
-                    warnings.append("The generated draft could not be safely grounded, so the answer uses exact relevant excerpts from the retrieved sources.")
+                simplification_status = simplified.status
+                if simplified.answer:
+                    answer = simplified.answer
+                    model, provider_used = status["model"], status["provider"]
+                    verification = {
+                        "verified": True, "method": "lexical-simplification-check", "citationReferencesValid": True,
+                        "rewrittenSpanCount": simplified.rewritten, "retainedSpanCount": simplified.retained,
+                        "note": "Automated checks compared each rewrite with its selected source. Compare the original excerpts to confirm meaning.",
+                    }
+                    if simplified.retained:
+                        warnings.append("Some passages kept their original wording to preserve source details.")
+                elif simplification_status == "unchanged":
+                    warnings.append("The rewrite kept the original wording; original excerpts are shown.")
                 else:
-                    abstained = True
-                    warnings.append("The generated draft lacked usable evidence references, and no directly relevant source excerpts were available.")
-            if not abstained:
-                citations = {int(match) for match in _CITATION.findall(answer)}
-                valid_citations = bool(citations) and citations <= {block.index for block in blocks}
-                report = verify_with_mode(answer, blocks, question=question)
-                if not report.verified and not extractive_fallback:
-                    answer, report, omitted = verified_supported_claims(answer, blocks, question)
-                    if omitted:
-                        warnings.append("Claims that could not be supported by the supplied evidence were omitted; the remaining answer was checked again.")
-                if not report.verified and not extractive_fallback:
-                    fallback = _build_extractive_fallback(query, blocks, fmt.marks)
-                    if fallback:
-                        answer = fallback
-                        extractive_fallback = True
-                        model = "extractive-evidence-fallback"
-                        warnings.append("The generated draft contained claims the verifier could not support; it was replaced with exact relevant excerpts from the retrieved sources.")
-                        citations = {int(match) for match in _CITATION.findall(answer)}
-                        valid_citations = bool(citations) and citations <= {block.index for block in blocks}
-                        report = verify_with_mode(answer, blocks, question=question)
-                if report.verified and valid_citations and diagram_requested:
-                    from generation.diagrams import ensure_source_diagrams
-                    completed, diagram_notes = ensure_source_diagrams(answer, blocks, question)
-                    completed_report = verify_with_mode(completed, blocks, question=question)
-                    if completed_report.verified:
-                        answer, report = completed, completed_report
-                        warnings.extend(diagram_notes)
-                    else:
-                        warnings.append("A recovered diagram did not pass final evidence checks and was omitted.")
-                if not report.verified or not valid_citations:
-                    abstained = True
-                    warnings.append("The available evidence excerpts did not pass answer verification; the answer was withheld.")
-                verification = {**report.summary(), "method": "extractive-source-excerpts" if extractive_fallback else "lexical-attribution",
-                    "citationReferencesValid": valid_citations,
-                    "note": "The extractive fallback quotes supplied source text. Generated answers use lexical support checks, which are not a guarantee of factual correctness."}
-                if not report.verified:
-                    warnings.append("Some claims could not be confirmed by lexical evidence checks. Review the sources before relying on this answer.")
-                if extractive_fallback:
-                    warnings.append("These excerpts may not cover every required step or detail; review the source passages.")
-                if finish_reason in ("length", "max_tokens"):
-                    warnings.append("The provider reached its output limit; this answer may be incomplete.")
-    if abstained:
+                    warnings.append("The simplified wording did not pass checks; original excerpts are shown instead.")
+            except GenerationUnavailableError as exc:
+                if enabled():
+                    record("provider_error", error_type=type(exc).__name__, status_code=getattr(exc, "status_code", None))
+                    record("provider_draft", status="incomplete", text=draft, finish_reason=finish_reason, model=status["model"])
+                hosted_used = hosted_used or bool(getattr(exc, "hosted_attempted", False))
+                warnings.append("Simplification was unavailable; original excerpts are shown instead.")
+        elif answer_mode == "simple":
+            simplification_status = "no_evidence"
+    if document_ids == []:
+        warnings.append("No documents are selected. Select one or more documents to search.")
+    if abstained and visual_answer is not None:
+        reason = evidence_selection.get("visualQuantityReason")
+        answer = ("More than one source image could match. Select the document and specify the page or figure."
+                  if reason == "multiple_images" else
+                  "I couldn't read a reliable quantity or count from the selected source image.")
+    elif abstained:
         answer = "I don't have enough supported evidence to answer this reliably. Try a more specific question or add relevant documents."
     if graph_rag_status == "unavailable":
         warnings.append("Entity-relation graph retrieval was unavailable; this answer used the available dense and document-structure evidence only.")
@@ -418,14 +443,19 @@ async def stream_with_memory(db: Any, *, user_id: str, session_id: str, question
     elif graph_rag_status == "empty":
         warnings.append("No entity-relation graph has been built for this account's documents yet; dense and document-structure evidence was used.")
     if hosted_used:
-        warnings.append("Groq was used or attempted for this answer; the provider request includes supplied evidence and bounded conversation context.")
+        warnings.append("Groq was used or attempted for this answer. The rewrite received the resolved question and selected evidence.")
     if fallback_used:
         warnings.append("Local Ollama inference failed or timed out; Groq generated the replacement draft.")
     if routing.get("hosted"):
         warnings.append("The query router used or attempted Groq to classify this question; routing sends the question, not document passages.")
+    if enabled():
+        record("final_decision", answer=answer, abstained=abstained, verification=verification,
+               model=model, warnings=warnings, sources=diagnostic_sources(sources))
     latency_ms = int((time.perf_counter() - started) * 1000)
     metadata = {"sources": [source_payload(chunk) for chunk in sources], "verification": verification,
                 "engine": provider_used, "model": model, "workspace": workspace, "task": task,
+                "answerMode": answer_mode, "originalAnswer": original_answer,
+                "simplificationStatus": simplification_status, "evidenceSelection": evidence_selection,
                 "marks": fmt.marks if workspace == "student" else 0, "warnings": warnings,
                 "insufficientContext": abstained, "abstained": abstained, "latencyMs": latency_ms,
                 "firstTokenMs": first_token_ms, "fallbackUsed": fallback_used,
@@ -447,15 +477,16 @@ async def stream_with_memory(db: Any, *, user_id: str, session_id: str, question
         "retrievalScore": max(scores, default=0), "avgRetrievalScore": sum(scores) / len(scores) if scores else 0,
         "sourceCount": len(sources), "uniqueDocuments": len({s.document_id for s in sources}),
         "factualGrounded": False, "insufficientContext": abstained,
-        "sources": [{"id": s.chunk_id, "documentId": s.document_id, "documentName": s.document_name,
-                     "content": s.content, "page": s.page, "relevanceScore": s.score, "status": "UNVERIFIED"} for s in sources],
+        "sources": [{**source_payload(s), "id": s.chunk_id,
+                     "relevanceScore": s.score, "status": "UNVERIFIED"} for s in sources],
         "generation": metadata, "pipelineVersion": PIPELINE_VERSION}, db=db)
     result = ConversationAnswer(session_id=str(session_id), question=question, retrieval_query=query,
         followup_resolved=resolved, answer=answer, engine=provider_used, model=model,
         marks=fmt.marks if workspace == "student" else 0, verification=verification, warnings=warnings,
         sources=sources, history=[m.as_dict() for m in history], rerank=rerank,
         insufficient_context=abstained, abstained=abstained, latency_ms=latency_ms,
-        workspace=workspace, task=task, first_token_ms=first_token_ms, hosted=hosted_used or bool(routing.get("hosted")),
+        answer_mode=answer_mode, original_answer=original_answer, simplification_status=simplification_status,
+        evidence_selection=evidence_selection, workspace=workspace, task=task, first_token_ms=first_token_ms, hosted=hosted_used or bool(routing.get("hosted")),
         timings={"retrievalMs": retrieval_ms, "routingMs": routing.get("latencyMs", 0),
                  "firstTokenMs": first_token_ms, "totalMs": latency_ms})
     # Do not expose unverified provider text to the chat or voice client. The

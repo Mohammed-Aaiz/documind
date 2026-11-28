@@ -73,6 +73,23 @@ afterEach(() => {
 });
 
 describe('Workspace STT/TTS coordination', () => {
+  it('blocks text and voice requests when no documents are selected', () => {
+    mocks.workspace.documentIds = [];
+    mocks.workspace.chatInput = 'Define photosynthesis';
+    render(<WorkspacePage onNavigate={() => {}} />);
+    expect((screen.getByRole('button', { name: 'Send question' }) as HTMLButtonElement).disabled).toBe(true);
+    expect((screen.getByRole('button', { name: 'Voice conversation' }) as HTMLButtonElement).disabled).toBe(true);
+    fireEvent.keyDown(screen.getByRole('textbox', { name: 'Ask your documents' }), { key: 'Enter' });
+    expect(mocks.workspace.sendMessage).not.toHaveBeenCalled();
+    expect(screen.getByText(/No sources selected/)).toBeTruthy();
+  });
+
+  it('keeps the microphone disabled while a conversation is loading', () => {
+    mocks.workspace.sessionsLoading = true;
+    render(<WorkspacePage onNavigate={() => {}} />);
+    expect((screen.getByRole('button', { name: 'Voice conversation' }) as HTMLButtonElement).disabled).toBe(true);
+  });
+
   it('10. the microphone cannot capture the Oracle reading an answer aloud', async () => {
     const entries = installFetchMock();
     render(<WorkspacePage onNavigate={() => {}} />);
@@ -124,12 +141,12 @@ describe('Workspace STT/TTS coordination', () => {
 
     // The Oracle answers again while the first answer is still being read
     // aloud. The newly mounted (idle) control must not re-enable the mic.
-    (mocks.workspace.messages as unknown[]).push({
+    mocks.workspace.messages = [...(mocks.workspace.messages as unknown[]), {
       id: 'm2',
       sender: 'oracle',
       text: 'A second answer.',
       timestamp: '2026-01-01T00:00:01Z',
-    });
+    }];
     rerender(<WorkspacePage onNavigate={() => {}} />);
 
     // A is still the owner: its control is the only one playing, and the

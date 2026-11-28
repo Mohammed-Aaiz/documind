@@ -21,7 +21,8 @@ def provider_answer(monkeypatch):
     result = SimpleNamespace(answer="The interval is six months [1].", sources=[],
         insufficient_context=False, abstained=False, engine="groq", marks=10,
         verification={"verified": True, "status": "SUPPORTED"}, warnings=[],
-        pipeline_version="visual-spatial-dual-path-v3")
+        pipeline_version="source-preserving-v1", answer_mode="original",
+        original_answer="The interval is six months [1].", simplification_status="not_requested", evidence_selection={})
     mock = AsyncMock(return_value=result)
     monkeypatch.setattr(service, "answer_with_memory", mock)
     return result, mock

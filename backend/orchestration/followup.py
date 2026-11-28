@@ -12,18 +12,18 @@ cannot become a source of facts that the documents do not contain.
 
 from __future__ import annotations
 
+import re
 from typing import Iterable, Mapping, Sequence
 
-#: A question with this many words or fewer is treated as a continuation.
+#: Short fragments with no named subject can refer to the preceding turn.
 MAX_FOLLOWUP_WORDS = 6
 
-#: Openers that make a short question a continuation by themselves.
+#: Openers that mark a continuation by themselves.
 FOLLOWUP_CUES: tuple[str, ...] = (
     "and ",
     "also ",
     "what about",
     "how about",
-    "why",
     "how so",
     "then ",
     "else",
@@ -40,6 +40,24 @@ FOLLOWUP_CUES: tuple[str, ...] = (
     "elaborate",
     "go on",
     "continue",
+)
+
+_DIRECT_REQUEST = re.compile(
+    r"^(?:please\s+)?(?:(?:can|could|would)\s+you\s+)?"
+    r"(?:(?:with|using)\s+(?:(?:a|an|neat|clear|labelled|labeled)\s+){0,4}diagrams?[,\s]+)?"
+    r"(?:explain|describe|define|discuss|compare|contrast|evaluate|identify|list|name|give|state|"
+    r"what|which|who|where|when|how|why|is|are|does|do|did)\s+(.+)",
+)
+_REFERENCE_WORDS = frozenset("it its they their them this that these those".split())
+_LEADING_REFERENCE = re.compile(
+    r"^(?:(?:the|about|what|how|why|does|do|did|is|are|can|could|will|would|was|were)\s+){0,3}"
+    r"(?:it|its|they|their|them|this|that|these|those|former|latter|above|previous)\b"
+)
+_REQUEST_WORDS = frozenset(
+    "a an the about of on to and or is are do does did was were can could would be in with for any "
+    "one two three four five six seven eight nine ten eleven twelve first second third next last "
+    "point points example examples type types kind kinds detail details more briefly other again "
+    "definition working principle advantages disadvantages difference reason reasons happen mean".split(),
 )
 
 #: Upper bound for the composed retrieval query, so a long previous turn cannot
@@ -76,7 +94,16 @@ def is_followup(question: str) -> bool:
         return False
     if any(text.startswith(cue) for cue in FOLLOWUP_CUES):
         return True
-    return len(text.split()) <= MAX_FOLLOWUP_WORDS
+    short = len(text.split()) <= MAX_FOLLOWUP_WORDS
+    direct = _DIRECT_REQUEST.match(text)
+    if direct:
+        subject = direct.group(1)
+        words = set(re.findall(r"[^\W\d_]\w*", subject))
+        if _LEADING_REFERENCE.match(subject) or (short and words & _REFERENCE_WORDS):
+            return True
+        if words - _REQUEST_WORDS:
+            return False
+    return short
 
 
 def resolve_followup(question: str, history: Iterable[object]) -> tuple[str, bool]:

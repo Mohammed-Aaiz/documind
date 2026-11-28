@@ -195,3 +195,51 @@ class TestControlChannel:
         instance, _events = session
         instance._on_channel_message('{"type": "answer_format", "answerFormat": "7"}')
         assert instance.answer_format is AnswerFormat.TEN
+
+
+async def test_close_awaits_reader_and_turn_cleanup(session):
+    instance, _ = session
+    cleaned = []
+    async def worker(name):
+        try:
+            await asyncio.Event().wait()
+        finally:
+            await asyncio.sleep(0)
+            cleaned.append(name)
+    instance._reader_task = asyncio.create_task(worker("reader"))
+    instance._turn_task = asyncio.create_task(worker("turn"))
+    await asyncio.sleep(0)
+    await instance.close()
+    assert set(cleaned) == {"reader", "turn"}
+
+async def test_turn_can_close_its_own_session_without_awaiting_itself(session):
+    instance, _ = session
+    async def turn():
+        await instance.close()
+        return "closed"
+    instance._turn_task = asyncio.create_task(turn())
+    assert await asyncio.wait_for(instance._turn_task, timeout=2) == "closed"
+
+
+async def test_cancelled_close_does_not_cancel_shared_teardown(session):
+    instance, _ = session
+    cleanup_started = asyncio.Event()
+    allow_cleanup = asyncio.Event()
+    async def worker():
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cleanup_started.set()
+            await allow_cleanup.wait()
+    voice_webrtc._sessions[instance.id] = instance
+    instance._reader_task = asyncio.create_task(worker())
+    await asyncio.sleep(0)
+    first_close = asyncio.create_task(instance.close())
+    await asyncio.wait_for(cleanup_started.wait(), timeout=2)
+    first_close.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await first_close
+    allow_cleanup.set()
+    await asyncio.wait_for(instance.close(), timeout=2)
+    assert instance.pc.connectionState == "closed"
+    assert instance.id not in voice_webrtc._sessions

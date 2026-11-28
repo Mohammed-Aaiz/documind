@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import pytest
+
 from orchestration.followup import (
     MAX_RETRIEVAL_QUERY_CHARS,
     is_followup,
@@ -35,22 +37,38 @@ class TestIsFollowup:
 
 
 class TestResolveFollowup:
+    def test_referential_object_keeps_the_previous_topic(self):
+        assert resolve_followup("What causes this?", HISTORY) == (
+            "What is the lidar calibration interval? What causes this?", True
+        )
+        assert resolve_followup("What causes tides?", HISTORY) == ("What causes tides?", False)
+
     def test_first_turn_is_used_verbatim(self):
         query, resolved = resolve_followup("What is the calibration interval?", [])
         assert query == "What is the calibration interval?"
         assert resolved is False
 
-    def test_followup_includes_the_previous_question(self):
-        query, resolved = resolve_followup("And the second one?", HISTORY)
+    @pytest.mark.parametrize("question", ["And the second one?", "What does it mean?", "Explain that in more detail."])
+    def test_followup_includes_the_previous_question(self, question):
+        query, resolved = resolve_followup(question, HISTORY)
         assert resolved is True
         assert query.startswith("What is the lidar calibration interval?")
-        assert query.endswith("And the second one?")
+        assert query.endswith(question)
 
-    def test_standalone_question_ignores_history(self):
-        question = "Which maintenance procedure applies to the lidar array during winter operation?"
+    @pytest.mark.parametrize("question", [
+        "Which maintenance procedure applies to the lidar array during winter operation?",
+        "Explain wind energy.",
+        "What is VAWT?",
+    ])
+    def test_standalone_question_ignores_history(self, question):
         query, resolved = resolve_followup(question, HISTORY)
         assert query == question
         assert resolved is False
+
+    def test_standalone_example_question_keeps_its_new_requested_count(self):
+        previous = [{"role": "user", "content": "Explain 3 examples of renewable energy."}]
+        question = "Explain 4 examples of renewable energy."
+        assert resolve_followup(question, previous) == (question, False)
 
     def test_identical_question_is_not_duplicated(self):
         query, resolved = resolve_followup("What is the lidar calibration interval?", HISTORY)

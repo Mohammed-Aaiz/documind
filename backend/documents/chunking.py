@@ -742,7 +742,11 @@ class _Builder:
         meta = ChunkMeta(
             page=page,
             heading_path=heading_path,
-            section=heading_path[-1] if heading_path else None,
+            # ``section`` is a compact convenience field backed by
+            # ``VARCHAR(512)``. Keep the full (possibly noisy OCR) heading in
+            # ``heading_path`` for provenance, but bound this denormalized leaf
+            # so a single malformed heading cannot abort the document upload.
+            section=heading_path[-1][:512] if heading_path else None,
             element_type=_chunk_element_type(element_types),
             chunker_version=self.version,
             token_count=self.counter(content),

@@ -1,11 +1,14 @@
-"""Integration database lifecycle — BLOCKED pending external authorization.
+"""Integration database lifecycle — authorized by server-enforced least privilege.
 
-Step 1.6K supersedes the historical workflow below: create authorization refuses
-before probes, existence checks or SQL. Drop and row-cleanup authorization always
-refuse, including for constructed Python proofs. No lifecycle is currently enabled.
-The retained workflow documents the intended shape, not authorization to run it.
+Since 2026-10-22 (owner decision, replacing Step 1.6K's blanket refusal) create,
+drop and row cleanup are authorized by ``evaluation.lifecycle_authority``: the
+role in the target DSN must have ``CREATEDB``, must not be a superuser or a role
+creator, must own the database it drops or cleans, and must be unable to reach
+the application database.  Every DDL statement runs on that same role's
+credentials, so the server enforces exactly what the gate checked.  When the
+boundary cannot be established, everything below still refuses.
 
-Historically: provision an explicitly isolated PostgreSQL database for integration tests.
+Provision an explicitly isolated PostgreSQL database for integration tests.
 
 Why this exists
 ---------------
@@ -59,7 +62,7 @@ import socket
 import subprocess
 import sys
 from contextlib import contextmanager
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import unquote, urlsplit, urlunsplit
 
 from typing import NamedTuple
 
@@ -179,10 +182,11 @@ def assert_isolated_target() -> str:
         application_url=application_dsn,
     )
 
-    # This fixture creates, migrates and drops the target through the
-    # application server's maintenance connection (``_drop_database`` and
-    # ``psql_value`` connect to the application's host and port).  A target on
-    # another server would therefore be acted on in the wrong place, so refuse it.
+    # The lifecycle now runs on the target's *own* credentials, so this is no
+    # longer about which connection the DDL borrows.  It is kept as a deliberate
+    # narrowing: this fixture provisions and verifies on the server the
+    # application itself uses, so an override that names some other host is a
+    # configuration mistake rather than a supported target.
     target_host, target_port, _ = database_identity(target)
     app_host, app_port, _ = database_identity(application_dsn)
     if (target_host.lower(), target_port) != (app_host.lower(), app_port):
@@ -190,27 +194,29 @@ def assert_isolated_target() -> str:
             "Refusing to run: the integration target is on a different server "
             f"({target_host}:{target_port}) from the application server "
             f"({app_host}:{app_port}). This fixture provisions the integration "
-            "database through the application server only. Use the same host and port."
+            "database on the application's own server only. Use the same host and port."
         )
 
     return target
 
 
 # ---------------------------------------------------------------------------
-# Disposal authorization (Step 1.6K: all lifecycle operations blocked)
+# Disposal authorization (connection-bound least privilege, 2026-10-22)
 #
 # Validating a URL is not permission to destroy a database.  Neither is a database
-# name, an environment variable, nor a target that differs from the application.
-# No proof issuer or external create authority exists. Python objects, configured
-# names, claimed successful creation and free-name checks cannot authorize work.
-# The retained create/drop workflow is unreachable behind fail-closed gates.
+# name, an environment variable, a Python proof object, nor a target that merely
+# differs from the application's.  The permission comes from the PostgreSQL
+# server, read from the connection that will do the work
+# (``evaluation.lifecycle_authority``): the role must own the database, must not
+# be a superuser or a role creator, and must be unable to reach the application
+# database.  When that cannot be established, every call below refuses.
 # ---------------------------------------------------------------------------
 
 
 def assert_disposal_authorized(dsn: str, *, proof=None) -> None:
-    """Refuse destruction of ``dsn`` unless ``proof`` covers it.
+    """Authorize dropping ``dsn``'s database as its own role, or refuse.
 
-    Delegates to the central contract.  It performs no I/O.
+    Delegates to the central contract, which opens a probe connection.
     """
     _central_assert_disposal_authorized(
         dsn,
@@ -221,10 +227,11 @@ def assert_disposal_authorized(dsn: str, *, proof=None) -> None:
 
 
 def assert_row_cleanup_authorized(dsn: str, *, proof: DisposalProof | None) -> None:
-    """Refuse row deletion in ``dsn`` unless ``proof`` is open for that exact target.
+    """Authorize row deletion inside ``dsn``, or refuse.
 
-    Delegates to the central contract.  Performs no I/O.  Creating a database
-    needs no proof; deleting its rows does.
+    Delegates to the central contract, which verifies the live session: the
+    target database, a non-superuser role that owns it, and no path to the
+    application database.
     """
     _central_assert_row_cleanup_authorized(
         dsn,
@@ -246,11 +253,12 @@ class ProvisionedDatabase(NamedTuple):
 
 
 def assert_authorized_destructive_target() -> str:
-    """Always refuses.  Kept so the ``__main__`` path cannot silently skip the gate.
+    """Return the target only if the server authorizes destroying it.
 
-    Validates the URL, then requires a disposal proof that this path cannot have,
-    because no enforceable lifecycle authority exists. Provisioning is also
-    blocked; changing entry points is not an authorization workaround.
+    Used by the ``__main__ --use-provisioned-database`` path, which cannot
+    provision or prove creation.  The server's answer still governs: the role in
+    ``DOCUMIND_INTEGRATION_DATABASE_URL`` must own the database and must not be
+    able to reach the application database, or this raises.
     """
     dsn = assert_isolated_target()
     assert_disposal_authorized(dsn)
@@ -299,28 +307,33 @@ def require_postgres() -> None:
 # ---------------------------------------------------------------------------
 
 
-def psql_value(dsn: str, sql: str, *, timeout: float = 60.0) -> str:
-    """Run ``sql`` against the database named by ``dsn``; return the bare value.
+def psql_value(dsn: str, sql: str, *, database: str | None = None, timeout: float = 60.0) -> str:
+    """Run ``sql`` against ``database`` (default: the one in ``dsn``).
 
-    ``-t -A`` (tuples only, unaligned) makes a single-value query come back as
-    exactly one unadorned line, so callers never parse psql's table formatting.
-    Binary discovery and credentials come from the same source the E2E harness
-    uses; the password travels through the environment, never argv.
+    The connection uses **the credentials in ``dsn``**, not the application's:
+    the lifecycle has to run as the least-privileged role the authority
+    verified, otherwise the server's privilege boundary would be bypassed by
+    borrowing the superuser connection.  ``-t -A`` (tuples only, unaligned)
+    makes a single-value query come back as one unadorned line.  The password
+    travels through the child's environment, never argv, and never errors.
     """
-    cfg = e2e_config.postgres()
+    parts = urlsplit(dsn)
     env = dict(os.environ)
-    if cfg.password:
-        env["PGPASSWORD"] = cfg.password
+    password = unquote(parts.password) if parts.password else None
+    if password:
+        env["PGPASSWORD"] = password
     else:
         env.pop("PGPASSWORD", None)
 
     result = subprocess.run(
         [
             e2e_config.psql_binary(),
-            "-h", cfg.host,
-            "-p", str(cfg.port),
-            "-U", cfg.user,
-            "-d", database_identity(dsn)[2],
+            "-X",
+            "-v", "ON_ERROR_STOP=1",
+            "-h", parts.hostname or "",
+            "-p", str(parts.port or 5432),
+            "-U", unquote(parts.username or ""),
+            "-d", database if database is not None else database_identity(dsn)[2],
             "-t", "-A",
             "-c", sql,
         ],
@@ -337,29 +350,34 @@ def psql_value(dsn: str, sql: str, *, timeout: float = 60.0) -> str:
     return result.stdout.strip()
 
 
-def database_exists(name: str) -> bool:
+def database_exists(name: str, *, dsn: str) -> bool:
+    """Whether ``name`` exists on ``dsn``'s server, asked as ``dsn``'s own role."""
     return (
         psql_value(
-            application_database_url(),
+            dsn,
             f"SELECT count(*) FROM pg_database WHERE datname = '{name}'",
+            database="postgres",
         )
         == "1"
     )
 
 
 def _drop_database(dsn: str, proof) -> None:
-    """Drop the database named by ``dsn``, but only with a proof that this run created it.
+    """Drop the database named by ``dsn``, as the role that created it.
 
     The gate reads the DSN passed in, not the environment, so configuration that
-    changed after provisioning cannot redirect the drop.  ``WITH (FORCE)`` ends
-    any leftover connection first, so cleanup is not defeated by a stray handle.
-    Requires PostgreSQL 13+; this project targets 16.
+    changed after provisioning cannot redirect the drop; the drop itself runs on
+    ``dsn``'s own credentials, so the server applies the same ownership rule the
+    gate checked.  ``WITH (FORCE)`` ends any leftover connection first, so
+    cleanup is not defeated by a stray handle.  Requires PostgreSQL 13+; this
+    project targets 16.
     """
     assert_disposal_authorized(dsn, proof=proof)
     name = target_name(dsn)
     psql_value(
-        application_database_url(),
+        dsn,
         f'DROP DATABASE IF EXISTS "{name}" WITH (FORCE)',
+        database="postgres",
     )
     # The database is gone, so its lifecycle closes and the proof becomes dead.
     release_database_proof(
@@ -368,13 +386,14 @@ def _drop_database(dsn: str, proof) -> None:
     )
 
 
-def _create_database(name: str) -> None:
-    """Refuse creation before I/O: enforceable create authorization is absent.
+def _create_database(dsn: str, name: str) -> None:
+    """Create ``name`` as ``dsn``'s role, after the server-bound authority allows it.
 
-    The application database's name remains prohibited independently.
+    The application database's name remains prohibited independently, and an
+    existing name is never adopted.
     """
     _central_assert_creation_authorized(
-        _with_database(application_database_url(), name),
+        _with_database(dsn, name),
         operation="creating an integration database",
         application_url=application_database_url(),
     )
@@ -383,7 +402,8 @@ def _create_database(name: str) -> None:
         raise RuntimeError(
             f"Refusing to create {name!r}: it is empty or the application database's name."
         )
-    psql_value(application_database_url(), f'CREATE DATABASE "{name}"')
+    # CREATE DATABASE cannot run from inside the database being created.
+    psql_value(dsn, f'CREATE DATABASE "{name}"', database="postgres")
 
 
 # ---------------------------------------------------------------------------
@@ -398,10 +418,26 @@ def _alembic_env(dsn: str) -> dict:
     variable outranks ``backend/.env``; passing it through the subprocess's own
     environment is therefore what aims Alembic at the isolated database.  This
     process's environment is left untouched.
+
+    The URL is normalised to the **async** driver the application actually uses.
+    Without that, ``env.py`` takes its synchronous branch, which imports
+    ``psycopg2`` — a package this project neither declares nor installs (found
+    2026-10-24: ``alembic upgrade head`` on a freshly provisioned disposable
+    database died with ``ModuleNotFoundError: No module named 'psycopg2'``).
     """
     env = dict(os.environ)
-    env["DATABASE_URL"] = dsn
+    env["DATABASE_URL"] = _async_dsn(dsn)
     return env
+
+
+def _async_dsn(dsn: str) -> str:
+    """``dsn`` with the ``postgresql+asyncpg`` driver, whatever it arrived as."""
+    from sqlalchemy.engine import make_url
+
+    url = make_url(dsn)
+    return url.set(drivername="postgresql+asyncpg").render_as_string(
+        hide_password=False
+    )
 
 
 def alembic_head() -> str:
@@ -517,18 +553,16 @@ USE_PROVISIONED_DATABASE_FLAG = "--use-provisioned-database"
 
 @contextmanager
 def provisioned_integration_database():
-    """Refuse provisioning until enforceable create/lifecycle authority exists.
+    """Create, migrate, verify and drop a database this run owns.
 
-    The retained lifecycle implementation below the create gate is unreachable.
-    A bare DSN or Python proof never enables it. No reachability or existence
-    check runs before that gate.
+    Provisioning is authorized by the server: the role in the target DSN must
+    have ``CREATEDB``, must not be a superuser or role creator, and must be
+    unable to reach the application database.  ``dsn`` is never the application
+    database, and an existing name is refused rather than adopted.
     """
-    # URL validation is pure string inspection.  Nothing below drops a database
-    # this run did not create.
     dsn = assert_isolated_target()
-    # Absence checks, reachability probes and provisioning are not permission.
-    # Refuse before any database/socket/subprocess access until create authority
-    # exists, separately from post-creation evidence and disposal permission.
+    # The create gate runs before any socket, subprocess or SQL: it cannot pass
+    # on a URL alone, and it refuses a role the server cannot be shown to bound.
     _central_assert_creation_authorized(
         dsn,
         operation="provisioning an integration database",
@@ -547,16 +581,15 @@ def provisioned_integration_database():
             "the integration database cannot be provisioned"
         )
 
-    # Creation authorization.  It needs no disposal proof: creating cannot destroy
-    # data, and a name that already exists is refused rather than adopted.  The
-    # proof comes only after the create succeeds, below.
+    # Creation authorization, now with the server's own answer about whether the
+    # name is free: an existing database is refused rather than adopted.
     _central_assert_creation_authorized(
         dsn,
         operation="the integration fixture (it creates the database)",
         application_url=application_database_url(),
-        database_exists=database_exists(name),
+        database_exists=database_exists(name, dsn=dsn),
     )
-    _create_database(name)
+    _create_database(dsn, name)
     # Only now does this run hold evidence that it created ``name``.
     proof = record_created_database(dsn)
     try:

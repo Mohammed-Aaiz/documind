@@ -293,10 +293,35 @@ async def test_graph_retrieval_is_owner_scoped_and_capped_at_three_hops(
     assert all(item.evidence_quote in item.content for item in candidates)
     assert all(item.graph_path.startswith("Alpha ") for item in candidates)
 
+    # An unselected intermediate document must not bridge into a selected
+    # downstream document, even when a foreign document is explicitly selected.
+    scoped = await retrieve_knowledge_graph_candidates(
+        db_session, str(owner.id), "How does Alpha connect?",
+        document_ids=[str(docs[0][0].id), str(docs[2][0].id), str(other_doc.id)],
+    )
+    assert {item.document_id for item in scoped} == {str(docs[0][0].id)}
+    assert await retrieve_knowledge_graph_candidates(
+        db_session, str(owner.id), "Alpha", document_ids=[]
+    ) == []
+    assert await retrieve_knowledge_graph_candidates(
+        db_session, str(owner.id), "Alpha", document_ids=[str(other_doc.id)]
+    ) == []
+
     foreign_candidates = await retrieve_knowledge_graph_candidates(
         db_session, str(other.id), "How does Alpha connect?", max_hops=3
     )
     assert {item.document_id for item in foreign_candidates} == {str(other_doc.id)}
+
+    # A corrupt first edge cannot act as an invisible bridge to otherwise
+    # valid downstream evidence. Exact source support is required per hop.
+    first_edge = (await db_session.execute(select(KnowledgeGraphRelation).where(
+        KnowledgeGraphRelation.document_id == docs[0][0].id
+    ))).scalar_one()
+    first_edge.evidence_quote = "This quotation does not occur in the source."
+    await db_session.flush()
+    assert await retrieve_knowledge_graph_candidates(
+        db_session, str(owner.id), "How does Alpha connect?", max_hops=3
+    ) == []
 
 
 @pytest.mark.asyncio

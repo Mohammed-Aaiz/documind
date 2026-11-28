@@ -12,6 +12,8 @@ from generation.providers import ProviderDelta
 from generation.service import RetrievedEvidence
 from orchestration import service
 from reliability import routes as reliability_routes
+from tests.fixtures.source_answer_evidence import sufficient_sources
+from generation.source_answers import assemble_source_answer
 
 
 @pytest.mark.asyncio
@@ -31,19 +33,24 @@ async def test_groq_provider_and_evidence_provenance_are_reported_and_persisted(
     monkeypatch.setattr("config.get_settings", lambda: settings)
     text = "The Kestrel platform performs autonomous survey missions in uneven terrain."
 
+    sources = sufficient_sources("Kestrel platform", text)
+    if visual_evidence:
+        for source in sources:
+            source.evidence_kind = "visual_patch"
+            source.spatial_regions = [{"id": "crop1", "bbox": [.1, .2, .7, .8], "visual_embedding": True}]
+    draft = assemble_source_answer("What is the Kestrel platform?", sources, 5).answer
+    assert draft
+
     async def retrieve(_db, owner, _query, **kwargs):
         assert owner == str(user.id)
         assert kwargs["query_routing"] is True
         return RetrievedEvidence(
-            [SourceChunk("c1", text, .9, "d1", "manual.pdf", 1,
-                evidence_kind="visual_patch" if visual_evidence else "chunk",
-                spatial_regions=[{"id": "crop1", "bbox": [.1, .2, .7, .8], "visual_embedding": True}]
-                    if visual_evidence else None)],
+            sources,
             knowledge_graph_status="empty",
         )
 
     async def groq_stream(_messages, **_kwargs):
-        yield ProviderDelta(text=text + " [1]", model="hosted-model", provider="groq", fallback_used=False)
+        yield ProviderDelta(text=draft, model="hosted-model", provider="groq", fallback_used=False)
         yield ProviderDelta(done=True, model="hosted-model", provider="groq", fallback_used=False, finish_reason="stop")
 
     async def store_reliability(*_args, **_kwargs):
@@ -53,7 +60,7 @@ async def test_groq_provider_and_evidence_provenance_are_reported_and_persisted(
     monkeypatch.setattr(service, "stream_answer", groq_stream)
     monkeypatch.setattr(reliability_routes, "store_query_reliability", store_reliability)
     events = [event async for event in service.stream_with_memory(
-        db_session, user_id=str(user.id), session_id=str(session.id), question="What is the Kestrel platform?",
+        db_session, user_id=str(user.id), session_id=str(session.id), question="What is the Kestrel platform?", answer_mode="simple",
     )]
     assert events[0]["data"]["provider"] == "groq"
     final = events[-1]["data"]
@@ -63,7 +70,7 @@ async def test_groq_provider_and_evidence_provenance_are_reported_and_persisted(
     assert final.abstained is False
     assert not any("replacement draft" in warning for warning in final.warnings)
     deltas = [event["data"] for event in events if event["event"] == "delta"]
-    assert deltas == [{"text": text + " [1]", "provisional": False}]
+    assert deltas == [{"text": draft, "provisional": False}]
 
     saved = (await db_session.execute(select(ChatMessage).where(
         ChatMessage.session_id == session.id, ChatMessage.sender == "oracle",

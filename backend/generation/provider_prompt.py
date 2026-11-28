@@ -99,6 +99,7 @@ def prioritize_question_parts(chunks: Sequence[Any], parts: Sequence[str]) -> li
         " ".join(getattr(chunk, "heading_path", None) or ()) + " " + str(getattr(chunk, "content", "") or "")
         for chunk in values))) for key, values in groups.items()}
     matched = []
+    match_terms: dict[tuple, set[str]] = {}
     for part in parts:
         terms = set(content_tokens(_COMMAND.sub("", part)))
         acronyms = topic_acronyms(part)
@@ -108,7 +109,14 @@ def prioritize_question_parts(chunks: Sequence[Any], parts: Sequence[str]) -> li
             best = max(eligible, key=lambda key: len(terms & group_terms[key]))
             if terms & group_terms[best]:
                 matched.append(best)
+                match_terms[best] = terms
     if len(matched) > 1 and any(len(groups[key]) > 1 for key in matched):
+        for key in matched:
+            values = groups[key]
+            best = max(range(len(values)), key=lambda index: len(
+                match_terms[key] & set(content_tokens(str(getattr(values[index], "content", "") or "")))
+            ))
+            groups[key] = [values[best], *values[:best], *values[best + 1:]]
         interleaved = [groups[key][index]
                        for index in range(max(len(groups[key]) for key in matched))
                        for key in matched if index < len(groups[key])]
@@ -317,7 +325,7 @@ def prepare_prompt(question: str, chunks: Sequence[Any], history: Sequence[dict]
     evidence_text: list[str] = []
     complete_text_sources: dict[str, int] = {}
     candidates = prioritize_question_parts(chunks, parts) if parts else list(chunks)
-    for chunk in candidates:
+    for candidate_index, chunk in enumerate(candidates):
         original_content = str(getattr(chunk, "content", "") or "").strip()
         content = original_content
         graph_quote = str(getattr(chunk, "knowledge_graph_quote", "") or "")
@@ -360,10 +368,15 @@ def prepare_prompt(question: str, chunks: Sequence[Any], history: Sequence[dict]
         # than the minimum evidence reserve. Prefer one complete usable source
         # over reserving output capacity for an answer with no evidence at all.
         extra = estimated_tokens(line) - remaining
-        if not blocks and 0 < extra <= max_tokens - 64:
+        if not blocks and len(parts) < 2 and 0 < extra <= max_tokens - 64:
             max_tokens -= extra
             remaining += extra
-        if estimated_tokens(line) > remaining:
+        reserve = min(max(0, remaining - 80), 150 * min(
+            max(0, len(parts) - len(blocks) - 1),
+            len(candidates) - candidate_index - 1,
+        ))
+        allowance = remaining - reserve
+        if estimated_tokens(line) > allowance:
             if shared_source is not None:
                 continue
             if student_answer and (
@@ -379,12 +392,12 @@ def prepare_prompt(question: str, chunks: Sequence[Any], history: Sequence[dict]
                     continue
                 candidate = (content + " " + part).strip()
                 label["text"] = candidate
-                if estimated_tokens(json.dumps(label, ensure_ascii=False)) > remaining:
+                if estimated_tokens(json.dumps(label, ensure_ascii=False)) > allowance:
                     break
                 content = candidate
             if graph_quote and graph_quote in original_content and graph_quote not in content:
                 label["text"] = graph_quote
-                if estimated_tokens(json.dumps(label, ensure_ascii=False)) <= remaining:
+                if estimated_tokens(json.dumps(label, ensure_ascii=False)) <= allowance:
                     content = graph_quote
             label["text"] = content
             line = json.dumps(label, ensure_ascii=False)

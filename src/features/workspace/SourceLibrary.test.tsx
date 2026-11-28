@@ -80,3 +80,25 @@ describe('SourceLibrary knowledge graph action', () => {
     expect(screen.queryByText(/relations?/)).toBeNull();
   });
 });
+
+
+describe('document answer scope', () => {
+  it('distinguishes all documents from an explicit empty selection', () => {
+    const setDocumentIds = vi.fn();
+    mocks.workspace.value = { ...mocks.workspace.value, documentIds: null, setDocumentIds };
+    const { rerender } = render(<SourceLibrary />);
+    fireEvent.click(screen.getByRole('checkbox', { name: /Use all documents/ }));
+    expect(setDocumentIds).toHaveBeenLastCalledWith([]);
+    mocks.workspace.value = { ...mocks.workspace.value, documentIds: [], setDocumentIds };
+    rerender(<SourceLibrary />);
+    fireEvent.click(screen.getByRole('checkbox', { name: 'Use biology.pdf for answers' }));
+    expect(setDocumentIds).toHaveBeenLastCalledWith(['doc-1']);
+    fireEvent.click(screen.getByRole('checkbox', { name: /Use all documents/ }));
+    expect(setDocumentIds).toHaveBeenLastCalledWith(null);
+  });
+  it('locks scope during an active text or voice answer', () => {
+    mocks.workspace.value = { ...mocks.workspace.value, documentIds: [], setDocumentIds: vi.fn() };
+    render(<SourceLibrary scopeLocked />);
+    expect(screen.getByRole('checkbox', { name: 'Use biology.pdf for answers' }).hasAttribute('disabled')).toBe(true);
+  });
+});

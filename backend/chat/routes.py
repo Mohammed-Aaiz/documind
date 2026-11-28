@@ -24,11 +24,13 @@ class AskRequest(BaseModel):
     topK: int = Field(default=5, ge=1, le=20)
     #: The configured Ollama/Groq provider is the product answer engine.
     #: ``generative`` remains a compatibility alias; extractive is retired.
-    engine: str = "provider"
+    engine: str = "source"
     #: Academic answer format for the generative engine: 5, 10 or 15 marks.
     answerFormat: str = "10"
     workspace: Literal["student", "research"] = "student"
     task: str = "answer"
+    answerMode: Literal["original", "simple"] = "original"
+    documentIds: list[uuid.UUID] | None = Field(default=None, max_length=100)
 
 
 class SourceOut(BaseModel):
@@ -139,6 +141,10 @@ class AskResponse(BaseModel):
     #: means the extractive path produced the answer (not "verified").
     verification: dict | None = None
     warnings: list[str] = []
+    answerMode: str = "original"
+    originalAnswer: str = ""
+    simplificationStatus: str = "not_requested"
+    evidenceSelection: dict = Field(default_factory=dict)
 
 
 def _sources_from_chunks(chunks) -> list[SourceOut]:
@@ -407,7 +413,8 @@ async def _answer_with_provider(body: AskRequest, current_user, db: AsyncSession
     try:
         result = await answer_with_memory(db, user_id=str(current_user.id), session_id=str(session.id),
             question=body.question, top_k=body.topK, answer_format=body.answerFormat,
-            workspace=body.workspace, task=body.task)
+            workspace=body.workspace, task=body.task, answer_mode=body.answerMode,
+            document_ids=None if body.documentIds is None else list(dict.fromkeys(str(value) for value in body.documentIds)))
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except GenerationUnavailableError as exc:
@@ -420,9 +427,18 @@ async def _answer_with_provider(body: AskRequest, current_user, db: AsyncSession
             avgRetrievalScore=sum(scores)/len(scores) if scores else 0,
             sourceCount=len(scores), uniqueDocuments=len({s.document_id for s in result.sources}),
             factualGrounded=False, insufficientContext=result.insufficient_context,
+            semanticSourceCount=sum(s.retrieval_path == "semantic" for s in result.sources),
+            structuralSourceCount=sum(s.retrieval_path == "structural" for s in result.sources),
+            hybridSourceCount=sum(s.retrieval_path == "hybrid" for s in result.sources),
+            structuralElementSourceCount=sum(s.evidence_kind == "structure_element" for s in result.sources),
+            structuralHopMax=max((s.structural_hops or 0 for s in result.sources), default=0),
+            pathAgreement=any(s.retrieval_path == "hybrid" for s in result.sources),
+            fusionEnabled=any(s.fusion_score is not None for s in result.sources),
             pipelineVersion=result.pipeline_version),
         outcome=Outcome.INSUFFICIENT_EVIDENCE.value if result.abstained else Outcome.PARTIAL.value,
-        engine=result.engine, marks=result.marks, verification=result.verification, warnings=result.warnings)
+        engine=result.engine, marks=result.marks, verification=result.verification, warnings=result.warnings,
+        answerMode=result.answer_mode, originalAnswer=result.original_answer,
+        simplificationStatus=result.simplification_status, evidenceSelection=result.evidence_selection)
 
 @router.post("/ask", response_model=AskResponse)
 async def ask(
@@ -430,14 +446,14 @@ async def ask(
     current_user: CurrentUser,
     db: AsyncSession = Depends(get_db),
 ):
-    """Answer with the configured provider and preserve the turn in its workspace."""
+    """Assemble source evidence, optionally simplify, and preserve the turn."""
     if not body.question.strip():
         raise HTTPException(status_code=400, detail="Question cannot be empty")
 
     # Provider selection is server-side; requests cannot trigger cloud fallback.
     engine = (body.engine or "provider").strip().lower()
-    if engine in ("provider", "generative"):
+    if engine in ("source", "provider", "generative"):
         return await _answer_with_provider(body, current_user, db)
     if engine == "extractive":
         raise HTTPException(status_code=410, detail="The custom extractive model has been retired. Use the configured answer provider.")
-    raise HTTPException(status_code=400, detail="engine must be provider or generative")
+    raise HTTPException(status_code=400, detail="engine must be source, provider or generative")

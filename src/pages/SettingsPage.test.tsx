@@ -115,6 +115,18 @@ afterEach(() => {
 });
 
 describe('SettingsPage honesty', () => {
+  it('preserves the draft when settings is disabled and reopened', async () => {
+    const entries = installFetchMock();
+    const page = (enabled: boolean) => <SettingsProvider enabled={enabled}><SettingsPage onNavigate={() => {}} /></SettingsProvider>;
+    const { rerender } = render(page(true));
+    await act(async () => { entries[0].resolveOk(serverDefaults()); });
+    fireEvent.change(combobox(), { target: { value: '24h' } });
+    expect(combobox().value).toBe('24h');
+    rerender(page(false));
+    rerender(page(true));
+    expect(entries).toHaveLength(1);
+    expect(combobox().value).toBe('24h');
+  });
   it('shows the authenticated identity and never a placeholder', async () => {
     const entries = installFetchMock();
     renderPage();

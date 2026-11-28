@@ -97,6 +97,42 @@ def test_reversed_relation_is_not_justified_by_the_same_supported_label_set():
     assert not validate_text_diagram(reversed_figure, evidence)
 
 
+@pytest.mark.parametrize("connector", ["  ^\n  |", "  ←"])
+def test_reverse_connector_does_not_authorize_forward_relation(connector):
+    from generation.diagrams import connections_supported
+    evidence = [EvidenceBlock(1, "The rotor drives the generator.")]
+    assert not connections_supported(f"Rotor [1]\n{connector}\nGenerator [1]", evidence)
+
+
+def test_relationship_word_used_as_noun_does_not_prove_connection():
+    from generation.diagrams import connections_supported
+    evidence = [EvidenceBlock(1, "A rotor is near a transmission drive beside the generator.")]
+    assert not connections_supported("Rotor [1]\n  v\nGenerator [1]", evidence)
+
+
+def test_numbered_labels_must_match_source_steps():
+    from generation.diagrams import connections_supported
+    evidence = [EvidenceBlock(1, "1. Lubricate the pump bearings.\n2. Inspect the lubrication lines.\nA pressure gauge and outlet valve are nearby.", document_id="doc", heading_path=("Pump working steps",))]
+    assert not connections_supported("1. Pressure gauge [1]\n v\n2. Outlet valve [1]", evidence)
+
+
+def test_distinct_procedure_headings_do_not_form_one_step_sequence():
+    from generation.diagrams import _step_groups
+    blocks = [
+        EvidenceBlock(1, "1. Open the pump intake valve.", document_id="doc", heading_path=("Pump operation", "Startup")),
+        EvidenceBlock(2, "2. Close the pump intake valve.", document_id="doc", heading_path=("Pump operation", "Shutdown")),
+    ]
+    assert _step_groups(blocks) == []
+
+
+def test_unmatched_bare_fence_does_not_hide_later_supported_prose_and_figure():
+    evidence = [EvidenceBlock(1, "Wind energy → Mechanical energy → Electrical energy.")]
+    answer = "```\nWind energy is converted [1].\n```text\nWind energy [1]\n v\nMechanical energy [1]\n v\nElectrical energy [1]\n```"
+    clean, retained, omitted = filter_text_diagrams(answer, evidence)
+    assert "Wind energy is converted [1]." in clean
+    assert retained == 1 and omitted == 1
+
+
 def test_relation_from_another_source_cannot_justify_a_false_figure_reference():
     evidence = [
         EvidenceBlock(1, "Wind is moving air. The rotor is a turbine component."),

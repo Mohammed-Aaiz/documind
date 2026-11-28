@@ -296,6 +296,7 @@ async def retrieve_knowledge_graph_candidates(
     max_seeds: int = 8,
     max_nodes: int = 48,
     max_candidates: int = 8,
+    document_ids: Sequence[str] | None = None,
 ) -> list[KnowledgeGraphCandidate]:
     """Retrieve source chunks reached through factual entity relations.
 
@@ -311,6 +312,9 @@ async def retrieve_knowledge_graph_candidates(
 
     if not query.strip() or max_hops < 1 or max_candidates < 1:
         return []
+    if document_ids is not None and not document_ids:
+        return []
+    selected = [_as_uuid(value) for value in document_ids] if document_ids is not None else None
     owner = _as_uuid(user_id)
     max_hops = min(int(max_hops), 3)
     max_nodes = max(1, min(int(max_nodes), 48))
@@ -328,6 +332,12 @@ async def retrieve_knowledge_graph_candidates(
         )
         .limit(max(1, min(int(max_seeds), 16)))
     )
+    if selected is not None:
+        scoped_mentions = select(KnowledgeGraphMention.entity_id).join(
+            Document, Document.id == KnowledgeGraphMention.document_id).where(
+            KnowledgeGraphMention.user_id == owner, Document.user_id == owner,
+            Document.id.in_(selected))
+        seed_stmt = seed_stmt.where(KnowledgeGraphEntity.id.in_(scoped_mentions))
     seeds = (await db.execute(seed_stmt)).fetchall()
     if not seeds:
         return []
@@ -405,9 +415,17 @@ async def retrieve_knowledge_graph_candidates(
             .order_by(KnowledgeGraphRelation.id.asc())
             .limit(128)
         )
+        if selected is not None:
+            stmt = stmt.where(KnowledgeGraphRelation.document_id.in_(selected))
         rows = (await db.execute(stmt)).fetchall()
         next_frontier: set[str] = set()
         for row in rows:
+            # An unsupported edge must not become a bridge to later evidence.
+            # Validate its source quotation before modifying traversal state.
+            quote = str(row.evidence_quote or "").strip()
+            content = str(row.content or "")
+            if not quote or not content or quote not in content:
+                continue
             subject_id = str(row.subject_entity_id)
             object_id = str(row.object_entity_id)
             if subject_id in frontier:
@@ -421,10 +439,6 @@ async def retrieve_knowledge_graph_candidates(
                 visited[neighbor_id] = path
                 next_frontier.add(neighbor_id)
 
-            quote = str(row.evidence_quote or "").strip()
-            content = str(row.content or "")
-            if not quote or not content or quote not in content:
-                continue
             chunk_id = str(row.chunk_id)
             candidate = KnowledgeGraphCandidate(
                 chunk_id=chunk_id,
@@ -453,17 +467,19 @@ async def retrieve_knowledge_graph_candidates(
     )[: max(1, min(int(max_candidates), 16))]
 
 
-async def knowledge_graph_status(db: AsyncSession, user_id: str) -> str:
+async def knowledge_graph_status(db: AsyncSession, user_id: str, *,
+                                 document_ids: Sequence[str] | None = None) -> str:
     """Report whether KG extraction is ready for any of this owner's docs."""
 
+    if document_ids is not None and not document_ids:
+        return "empty"
     owner = _as_uuid(user_id)
-    rows = (
-        await db.execute(
-            select(KnowledgeGraphExtraction.status).where(
-                KnowledgeGraphExtraction.user_id == owner
-            )
-        )
-    ).scalars().all()
+    statement = select(KnowledgeGraphExtraction.status).where(
+        KnowledgeGraphExtraction.user_id == owner)
+    if document_ids is not None:
+        statement = statement.where(KnowledgeGraphExtraction.document_id.in_(
+            [_as_uuid(value) for value in document_ids]))
+    rows = (await db.execute(statement)).scalars().all()
     states = set(rows)
     if "ready" in states or "partial" in states:
         return "available"

@@ -1,11 +1,11 @@
-"""Phase 3D reconciliation tests — the corrections made after the re-review.
+"""Phase 3D reconciliation tests â€” the corrections made after the re-review.
 
 These cover the three verified gaps and the two guards the contract requires:
 
   A. retrieval preserves the Phase 3D structure metadata
   B. reported evidence is never wider than what the QA model was supplied
   C. a missing QA model is UNAVAILABLE (not a generic FAILED)
-  D. the Brain remains the only orchestration path for /api/chat/ask
+  D. the product route uses shared conversation orchestration; Brain adapters remain historical
 
 Everything here is deterministic and tokenizer-free, so the invariants are
 checked even when the QA model or tokenizer cannot be loaded.  Real
@@ -217,7 +217,7 @@ class TestRetrievalMetadata:
 
 
 # ===========================================================================
-# B. Evidence invariant — reported ⊆ supplied
+# B. Evidence invariant â€” reported âŠ† supplied
 # ===========================================================================
 
 class TestEvidenceInvariant:
@@ -390,15 +390,20 @@ class TestGateCorrections:
 # D. Brain remains the only orchestration path
 # ===========================================================================
 
-class TestBrainIsThePath:
-    def test_ask_handler_delegates_to_brain(self):
-        """POST /api/chat/ask must go through Brain.process()."""
-        from chat import routes
-
-        ask_source = inspect.getsource(routes.ask)
-        assert "Brain(" in ask_source
-        assert "brain.process(ctx)" in ask_source
-        assert "rag_answer" not in ask_source
+class TestCurrentOrchestration:
+    @pytest.mark.asyncio
+    async def test_ask_handler_uses_shared_source_service(self, client, ask_auth, provider_answer):
+        """The rebuilt product forwards source mode and scope, without legacy QA."""
+        selected = [str(uuid.uuid4())]
+        response = await client.post("/api/chat/ask", headers=ask_auth["headers"], json={
+            "question": "Explain calibration", "engine": "source", "documentIds": selected,
+        })
+        assert response.status_code == 200, response.text
+        provider_answer[1].assert_awaited_once()
+        arguments = provider_answer[1].await_args.kwargs
+        assert arguments["answer_mode"] == "original"
+        assert arguments["document_ids"] == selected
+        assert arguments["user_id"] == ask_auth["user_id"]
 
     def test_ask_route_module_does_not_use_the_legacy_path(self):
         from chat import routes

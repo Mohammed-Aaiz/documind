@@ -38,6 +38,7 @@ import asyncio
 import uuid
 from typing import AsyncGenerator
 
+import pytest
 import pytest_asyncio
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import event
@@ -140,6 +141,29 @@ def event_loop():
 # Database fixtures
 # ---------------------------------------------------------------------------
 
+# File writes must share the isolation boundary of the SQLite database.
+# This fixture is an explicit dependency of db_session/app rather than global:
+# live E2E and guarded PostgreSQL fixtures keep their own storage configuration.
+@pytest.fixture
+def isolated_upload_storage(tmp_path, monkeypatch):
+    from config import get_settings
+    from documents import routes
+    from storage import file_store
+
+    root = tmp_path / "uploads"
+    root.mkdir()
+    monkeypatch.setenv("UPLOAD_DIR", str(root))
+    # Modules retain settings instances at import time. Patch each retained
+    # instance as well as the cached accessor, without clearing shared caches.
+    configurations = {id(value): value for value in (
+        get_settings(), routes.settings, file_store.settings,
+    )}
+    for settings in configurations.values():
+        monkeypatch.setattr(settings, "upload_dir", str(root))
+    yield root
+
+
+
 @pytest_asyncio.fixture(scope="session")
 async def _test_engine():
     """Create an async SQLite engine (session-scoped) with the type mapping."""
@@ -174,7 +198,7 @@ async def _create_tables(_test_engine):
 
 
 @pytest_asyncio.fixture
-async def db_session(_test_engine, _create_tables) -> AsyncGenerator[AsyncSession, None]:
+async def db_session(_test_engine, _create_tables, isolated_upload_storage) -> AsyncGenerator[AsyncSession, None]:
     """Provide a transactional session that is rolled back after each test."""
     async with _test_engine.connect() as conn:
         session = AsyncSession(bind=conn, expire_on_commit=False)
@@ -187,7 +211,7 @@ async def db_session(_test_engine, _create_tables) -> AsyncGenerator[AsyncSessio
 # ---------------------------------------------------------------------------
 
 @pytest_asyncio.fixture
-async def app(_test_engine, _create_tables):
+async def app(_test_engine, _create_tables, isolated_upload_storage):
     """Return a FastAPI test app with DB dependency overridden."""
     from main import app as real_app
     from storage.database import get_db

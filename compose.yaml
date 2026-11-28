@@ -11,6 +11,7 @@
 # Required (fail fast with a clear message when unset):
 #   POSTGRES_PASSWORD   database password
 #   JWT_SECRET_KEY      >=32-byte HS256 signing key (openssl rand -hex 32)
+#   GROQ_API_KEY        server-side API key for the Groq answer provider
 # Optional:
 #   POSTGRES_USER (documind) POSTGRES_DB (documind)
 #   CORS_ORIGINS   MAX_UPLOAD_SIZE_MB   OMP_NUM_THREADS
@@ -76,10 +77,12 @@ services:
       UPLOAD_DIR: /app/uploads
       MAX_UPLOAD_SIZE_MB: ${MAX_UPLOAD_SIZE_MB:-50}
       # Locally-provisioned models (mounted read-only below).
-      QA_MODEL_NAME: /app/models/documind-qa
       WHISPER_MODEL_NAME: /app/models/whisper/small
+      ANSWER_PROVIDER: groq
+      GROQ_API_KEY: ${GROQ_API_KEY:-${GROQ_API_URL:?Set GROQ_API_KEY (or legacy GROQ_API_URL) in the repo-root .env or environment}}
+      GROQ_MODEL: ${GROQ_MODEL:-openai/gpt-oss-20b}
       # Embedding model pre-fetched into the image at build time.
-      EMBEDDING_MODEL: /opt/documind-models/all-MiniLM-L6-v2
+      EMBEDDING_MODEL: /app/embeddings/assets/minilm
       OMP_NUM_THREADS: ${OMP_NUM_THREADS:-2}
       # Conversation memory.  Empty/unreachable REDIS_URL is not fatal: the
       # API reports memoryBackend="memory" instead of pretending to use Redis.

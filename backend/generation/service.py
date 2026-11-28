@@ -463,7 +463,8 @@ async def retrieve_evidence(
     question: str,
     top_k: int = 5,
     answer_format: AnswerFormat | str | int | None = None,
-    *, query_routing: bool = False,
+    *, query_routing: bool = False, allow_router_model: bool = True,
+    document_ids: Sequence[str] | None = None,
 ):
     """Retrieve dense, structural, table and entity-relation evidence.
 
@@ -481,6 +482,10 @@ async def retrieve_evidence(
         retrieve_table_row_evidence,
         table_evidence_enabled,
     )
+
+    if document_ids is not None:
+        return await _retrieve_scoped_evidence(db, user_id, question, top_k, document_ids,
+                                             query_routing=query_routing, allow_router_model=allow_router_model)
 
     async def dense_search():
         candidate_depth = min(32, max(20, top_k * 3)) if query_routing else top_k
@@ -509,30 +514,40 @@ async def retrieve_evidence(
             logger.warning("Graph availability check failed", exc_info=True)
             graph_state = "unavailable"
         if graph_state == "available":
-            from generation.query_router import route_query
-            decision = await route_query(question)
+            from generation.query_router import route_query, route_query_locally
+            decision = await route_query(question) if allow_router_model else route_query_locally(question)
             routing = {"path": decision.path, "source": decision.source, "reason": decision.reason,
                        "latencyMs": decision.latency_ms, "provider": decision.provider, "hosted": decision.hosted}
         else:
             # There is no benefit in paying for a neural router when the graph
             # index has not been built. Dense retrieval remains immediately useful.
             routing = {"path": "semantic", "source": "index-availability",
-                       "reason": "Entity graph is not available; use dense and document structure evidence.", "latencyMs": 0}
+                       "reason": "Use dense and document structure evidence without model routing.", "latencyMs": 0}
 
     async def finish(values, graph_status):
-        if query_routing and values:
+        from generation.diagnostic_capture import enabled, record, sources
+        from generation.topic_context import requested_examples
+        if enabled():
+            record("retrieval_candidates", query=question, graph_status=graph_status, candidates=sources(values), routing=routing)
+        example_count = requested_examples(question) if query_routing else None
+        if query_routing and (values or example_count):
             from generation.reranking import rerank_candidates
-            values, reranking = await rerank_candidates(question, values, top_k=top_k)
-            routing["reranker"] = reranking
-            from generation.topic_context import add_named_topic_anchors, expand_topic_context
+            from generation.topic_context import add_named_topic_anchors, expand_example_context, expand_topic_context
+            if values:
+                values, reranking = await rerank_candidates(question, values, top_k=top_k)
+                routing["reranker"] = reranking
+            if not example_count:
+                try:
+                    values = await add_named_topic_anchors(db, user_id, question, values)
+                except Exception:
+                    # Optional heading enrichment must not discard usable ranked
+                    # evidence if its database lookup is temporarily unavailable.
+                    logger.warning("Named topic anchors unavailable; retaining ranked evidence", exc_info=True)
             try:
-                values = await add_named_topic_anchors(db, user_id, question, values)
-            except Exception:
-                # Optional heading enrichment must not discard usable ranked
-                # evidence if its database lookup is temporarily unavailable.
-                logger.warning("Named topic anchors unavailable; retaining ranked evidence", exc_info=True)
-            try:
-                values, topic_coverage = await expand_topic_context(db, user_id, values, question=question)
+                if example_count:
+                    values, topic_coverage = await expand_example_context(db, user_id, question, values)
+                else:
+                    values, topic_coverage = await expand_topic_context(db, user_id, values, question=question)
             except Exception:
                 logger.warning("Topic context unavailable; preserving retrieved evidence", exc_info=True)
                 topic_coverage = {"status": "unavailable"}
@@ -689,6 +704,126 @@ async def retrieve_evidence(
                                   min(primary_rank.get(chunk.chunk_id, 1000), graph_rank.get(chunk.chunk_id, 1000)),
                                   chunk.chunk_id))
     return await finish(merged, graph_status)
+
+
+async def _retrieve_scoped_evidence(db, user_id: str, question: str, top_k: int,
+                                    document_ids: Sequence[str], *, query_routing: bool = False,
+                                    allow_router_model: bool = True) -> RetrievedEvidence:
+    """Explicit document scope: filter before ranking; never widen via enrichment.
+
+    Entity and visual discovery apply selected-document predicates before ranking.
+    Hierarchy, table and page enrichment can only follow already scoped seeds,
+    and each existing loader also applies authenticated ownership predicates.
+    """
+    import uuid
+    from chat.rag import retrieve_hybrid_chunks, retrieve_table_row_evidence, table_evidence_enabled
+    from generation.reranking import rerank_candidates
+    from generation.topic_context import expand_example_context, expand_topic_context, requested_examples
+    from generation.spatial_retrieval import enrich_spatial_sources
+
+    selected = list(dict.fromkeys(str(uuid.UUID(str(value))) for value in document_ids))
+    if len(selected) > 100:
+        raise ValueError("Select at most 100 documents.")
+    routing = {"path": "scoped_hybrid", "source": "document-selection", "hosted": False,
+               "documentIds": selected, "latencyMs": 0,
+               "reason": "Search only selected owned documents across enabled evidence paths."}
+    if not selected:
+        return RetrievedEvidence(routing=routing, knowledge_graph_status="not_requested")
+    allowed = set(selected)
+    graph_status = "not_requested"
+    graph_values = []
+    if query_routing:
+        from graph.service import knowledge_graph_status, retrieve_knowledge_graph_candidates
+        from chat.rag import SourceChunk, RETRIEVAL_KNOWLEDGE_GRAPH
+        try:
+            async with db.begin_nested():
+                graph_status = await knowledge_graph_status(db, user_id, document_ids=selected)
+            routing["path"] = "semantic"
+            if graph_status == "available":
+                from generation.query_router import route_query, route_query_locally
+                decision = await route_query(question) if allow_router_model else route_query_locally(question)
+                routing.update(path=decision.path, source=decision.source, reason=decision.reason,
+                               latencyMs=decision.latency_ms, provider=decision.provider, hosted=decision.hosted)
+                if routing["path"] != "semantic":
+                    async with db.begin_nested():
+                        candidates = await retrieve_knowledge_graph_candidates(
+                            db, user_id, question, document_ids=selected, max_hops=3,
+                            max_candidates=min(4, max(1, top_k)))
+                    graph_values = [SourceChunk(
+                        chunk_id=item.chunk_id, content=item.content, score=0.0,
+                        document_id=item.document_id, document_name=item.document_name,
+                        page=item.page, heading_path=item.heading_path, section=item.section,
+                        retrieval_path=RETRIEVAL_KNOWLEDGE_GRAPH,
+                        knowledge_graph_path=item.graph_path, knowledge_graph_hops=item.hops,
+                        knowledge_graph_predicate=item.predicate, knowledge_graph_quote=item.evidence_quote,
+                    ) for item in candidates if str(item.document_id) in allowed]
+                    graph_status = "retrieved" if graph_values else "available_no_match"
+                else:
+                    graph_status = "not_requested"
+        except Exception:
+            logger.warning("Scoped graph search unavailable; retaining semantic retrieval", exc_info=True)
+            graph_status = "unavailable"
+    values = []
+    if routing["path"] != "graph" or not graph_values:
+        values = await retrieve_hybrid_chunks(db, user_id, question, top_k=top_k,
+                    candidate_limit=min(32, max(20, top_k * 3)), document_ids=selected)
+        if routing["path"] == "graph":
+            routing["denseRescue"] = True
+    # Retain the graph quotation and trail when both routes find the same chunk.
+    by_id = {str(value.chunk_id): value for value in values}
+    by_id.update({str(value.chunk_id): value for value in graph_values})
+    values = list(by_id.values())
+    values = [value for value in values if str(value.document_id) in allowed]
+    values, routing["reranker"] = await rerank_candidates(question, values, top_k=top_k)
+    try:
+        if query_routing and requested_examples(question):
+            values, routing["topicContext"] = await expand_example_context(
+                db, user_id, question, values, document_ids=selected)
+        else:
+            values, routing["topicContext"] = await expand_topic_context(db, user_id, values, question=question)
+    except Exception:
+        logger.warning("Scoped topic expansion unavailable; retaining scoped seeds", exc_info=True)
+        routing["topicContext"] = {"status": "unavailable"}
+    values = [value for value in values if str(value.document_id) in allowed]
+    if values and table_evidence_enabled():
+        try:
+            async with db.begin_nested():
+                rows = await retrieve_table_row_evidence(db, user_id, question=question, chunks=values)
+            seen = {str(value.chunk_id) for value in values}
+            values.extend(value for value in rows if str(value.document_id) in allowed and str(value.chunk_id) not in seen)
+        except Exception:
+            logger.warning("Scoped table enrichment unavailable; retaining text evidence", exc_info=True)
+    spatial_status = "not_recorded"
+    if query_routing:
+        from generation.spatial_retrieval import is_spatial_query
+        if is_spatial_query(question):
+            from config import get_settings
+            from embeddings.visual import visual_model_status
+            from embeddings.visual_index import retrieve_visual_patches
+            settings = get_settings()
+            availability = visual_model_status(settings)
+            routing["visualIndex"] = availability["status"]
+            if availability["available"]:
+                try:
+                    async with db.begin_nested():
+                        patches = await retrieve_visual_patches(
+                            db, question, uuid.UUID(str(user_id)),
+                            document_ids=[uuid.UUID(value) for value in selected],
+                            top_k=min(4, top_k), settings=settings)
+                    values.extend(value for value in patches if str(value.document_id) in allowed)
+                    routing["visualIndex"] = "retrieved" if patches else "no_indexed_match"
+                except Exception:
+                    logger.warning("Scoped visual retrieval unavailable; retaining text", exc_info=True)
+                    routing["visualIndex"] = "unavailable"
+    if values:
+        try:
+            async with db.begin_nested():
+                values, spatial_status = await enrich_spatial_sources(db, user_id, question, values)
+        except Exception:
+            logger.warning("Scoped page enrichment unavailable; retaining text", exc_info=True)
+            spatial_status = "unavailable"
+    return RetrievedEvidence([value for value in values if str(value.document_id) in allowed],
+             routing=routing, knowledge_graph_status=graph_status, spatial_status=spatial_status)
 
 
 def verified_supported_claims(

@@ -536,6 +536,18 @@ def filter_text_diagrams(answer: str, evidence_blocks: Sequence[EvidenceBlock],
                 depth -= 1
             end += 1
         closed = depth == 0
+        if not closed and marker == "```" and nested:
+            next_opener = next(
+                (position for position in range(index + 1, len(lines))
+                 if lines[position].strip().startswith("```")
+                 and lines[position].strip() != "```"),
+                None,
+            )
+            if next_opener is not None:
+                kept.extend(lines[index + 1:next_opener])
+                omitted += 1
+                index = next_opener
+                continue
         end_exclusive = end - 1 if closed else len(lines)
         body = lines[index + 1:end_exclusive]
         # A caption inside a plain-text fence still labels that one figure.

@@ -1,11 +1,11 @@
 import { act, cleanup, fireEvent, render, renderHook, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-const mocks = vi.hoisted(() => ({ me: vi.fn(), list: vi.fn(), upload: vi.fn(), reprocess: vi.fn(), sessions: vi.fn(), create: vi.fn() }));
+const mocks = vi.hoisted(() => ({ me: vi.fn(), list: vi.fn(), upload: vi.fn(), reprocess: vi.fn(), sessions: vi.fn(), create: vi.fn(), stream: vi.fn(), history: vi.fn() }));
 vi.mock('../../lib/api', async (original) => ({
   ...await original<typeof import('../../lib/api')>(), apiGetMe: mocks.me,
   apiListDocuments: mocks.list, apiUploadDocument: mocks.upload, apiReprocessDocument: mocks.reprocess,
-  apiListSessions: mocks.sessions, apiCreateSession: mocks.create,
+  apiListSessions: mocks.sessions, apiCreateSession: mocks.create, apiStreamConversation: mocks.stream, apiGetConversation: mocks.history,
 }));
 
 import { AuthProvider, useAuth } from '../../context/AuthContext';
@@ -88,6 +88,52 @@ describe('Account recovery', () => {
 });
 
 describe('Source recovery', () => {
+  it('uploads PNG and JPEG sources without treating them as unsupported files', async () => {
+    const files = [new File(['image'], 'items.PNG', { type: 'image/png' }), new File(['image'], 'parts.jpeg', { type: 'image/jpeg' })];
+    mocks.upload
+      .mockResolvedValueOnce({ ...document, id: 'image-1', name: files[0].name, fileType: 'png' })
+      .mockResolvedValueOnce({ ...document, id: 'image-2', name: files[1].name, fileType: 'jpeg' });
+    const { result } = renderHook(() => useDocuments(profile.email));
+    await act(() => result.current.addFiles(files));
+    expect(mocks.upload.mock.calls).toEqual(files.map((file) => [file]));
+    expect(result.current.files.map(({ type }) => type)).toEqual(['jpeg', 'png']);
+    expect(result.current.uploadError).toBeNull();
+  });
+
+  it('shares an in-flight refresh, skips hidden-tab polling, and aborts stale account reads', async () => {
+    vi.useFakeTimers();
+    const hidden = vi.spyOn(window.document, 'hidden', 'get').mockReturnValue(false);
+    let resolveOld!: (documents: unknown[]) => void;
+    try {
+      mocks.list
+        .mockResolvedValueOnce([{ ...document, status: 'processing' }])
+        .mockReturnValueOnce(new Promise((resolve) => { resolveOld = resolve; }))
+        .mockResolvedValueOnce([]);
+      const { result, rerender } = renderHook(({ identity }) => useDocuments(identity), {
+        initialProps: { identity: profile.email },
+      });
+      await act(async () => {});
+      expect(result.current.files[0].status).toBe('processing');
+      hidden.mockReturnValue(true);
+      await act(async () => vi.advanceTimersByTime(12000));
+      expect(mocks.list).toHaveBeenCalledTimes(1);
+      hidden.mockReturnValue(false);
+      await act(async () => { window.document.dispatchEvent(new Event('visibilitychange')); });
+      act(() => { void result.current.refreshFiles(); });
+      await act(async () => vi.advanceTimersByTime(12000));
+      expect(mocks.list).toHaveBeenCalledTimes(2);
+      const signal = mocks.list.mock.calls[1][0] as AbortSignal;
+      rerender({ identity: 'other@example.test' });
+      await act(async () => resolveOld([document]));
+      expect(signal.aborted).toBe(true);
+      expect(mocks.list).toHaveBeenCalledTimes(3);
+      expect(result.current.files).toEqual([]);
+    } finally {
+      hidden.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
   it('does not let a late background refresh remove a newly uploaded source', async () => {
     let resolve!: (documents: unknown[]) => void;
     mocks.list.mockReturnValueOnce(new Promise((done) => { resolve = done; }));
@@ -133,6 +179,70 @@ describe('Source recovery', () => {
 });
 
 describe('Conversation loading', () => {
+  it('aborts a superseded history request and keeps the newer selection', async () => {
+    let resolveOld!: (history: unknown) => void;
+    mocks.history
+      .mockReturnValueOnce(new Promise((resolve) => { resolveOld = resolve; }))
+      .mockResolvedValueOnce({ messages: [{ role: 'assistant', content: 'New selection', createdAt: 'now' }] });
+    const { result } = renderHook(() => useWorkspaceChats('student', profile.email));
+    await waitFor(() => expect(result.current.sessionsLoading).toBe(false));
+    act(() => { void result.current.openConversation('old'); });
+    const signal = mocks.history.mock.calls[0][2] as AbortSignal;
+    await act(async () => result.current.openConversation('new'));
+    expect(signal.aborted).toBe(true);
+    await act(async () => resolveOld({ messages: [{ role: 'assistant', content: 'Old selection', createdAt: 'then' }] }));
+    expect(result.current.activeSessionId).toBe('new');
+    expect(result.current.messages[0].text).toBe('New selection');
+  });
+
+  it('does not fetch a full chat list after a reply when the server already supplied its first-turn preview', async () => {
+    mocks.sessions.mockResolvedValueOnce([{ id: 'known-chat', preview: 'First question', workspace: 'student' }]);
+    mocks.history.mockResolvedValueOnce({ messages: [] });
+    mocks.stream.mockResolvedValueOnce({ history: [], memoryBackend: 'postgresql' });
+    const { result } = renderHook(() => useWorkspaceChats('student', profile.email));
+    await waitFor(() => expect(result.current.sessions).toHaveLength(1));
+    await act(async () => result.current.openConversation('known-chat'));
+    act(() => result.current.setChatInput('Second question'));
+    await act(async () => result.current.sendMessage());
+    expect(mocks.stream).toHaveBeenCalledTimes(1);
+    expect(mocks.sessions).toHaveBeenCalledTimes(1);
+    expect(result.current.sessions[0].preview).toBe('First question');
+  });
+
+  it('rejects an empty explicit source scope without creating a chat or losing the question', async () => {
+    const { result } = renderHook(() => useWorkspaceChats('student', profile.email));
+    await waitFor(() => expect(result.current.sessionsLoading).toBe(false));
+    act(() => { result.current.setDocumentIds([]); result.current.setChatInput('Define photosynthesis'); });
+    await act(async () => result.current.sendMessage());
+    expect(mocks.create).not.toHaveBeenCalled();
+    expect(mocks.stream).not.toHaveBeenCalled();
+    expect(result.current.chatInput).toBe('Define photosynthesis');
+    expect(result.current.chatError).toContain('Choose at least one source');
+  });
+
+  it('does not reuse the previous source scope after a failed history load', async () => {
+    mocks.history.mockRejectedValueOnce(new Error('History unavailable'));
+    const { result } = renderHook(() => useWorkspaceChats('student', profile.email));
+    await waitFor(() => expect(result.current.sessionsLoading).toBe(false));
+    act(() => result.current.setDocumentIds(['previous-source']));
+    await act(async () => result.current.openConversation('unavailable-chat'));
+    expect(result.current.activeSessionId).toBeNull();
+    expect(result.current.documentIds).toBeNull();
+    expect(result.current.chatError).toBe('History unavailable');
+  });
+
+  it('restores a chat scope after returning home without leaking it into a new draft', async () => {
+    mocks.history.mockResolvedValue({ messages: [] });
+    const { result } = renderHook(() => useWorkspaceChats('student', profile.email));
+    await waitFor(() => expect(result.current.sessionsLoading).toBe(false));
+    await act(async () => result.current.openConversation('scoped-chat'));
+    act(() => result.current.setDocumentIds(['doc-1']));
+    act(() => result.current.backToHomepage());
+    expect(result.current.documentIds).toBeNull();
+    await act(async () => result.current.openConversation('scoped-chat'));
+    expect(result.current.documentIds).toEqual(['doc-1']);
+  });
+
   it('retains an explicit chat-list error and provides a successful retry', async () => {
     mocks.sessions.mockRejectedValueOnce(new Error('Chat list offline')).mockResolvedValueOnce([]);
     const { result } = renderHook(() => useWorkspaceChats('student', profile.email));
@@ -150,5 +260,31 @@ describe('Conversation loading', () => {
     await act(async () => result.current.sendMessage());
     expect(mocks.create).not.toHaveBeenCalled();
     expect(result.current.chatInput).toBe('What are these notes about?');
+  });
+});
+
+
+describe('answer wording selection', () => {
+  it('defaults to original and sends simple independently of depth, then restores history metadata', async () => {
+    mocks.create.mockResolvedValue({ id: 'session-1' });
+    const turn = { role: 'assistant', content: 'Simple answer', createdAt: 'now', metadata: { answerMode: 'simple', originalAnswer: 'Source passage [1].', evidenceSelection: { documentIds: ['doc-1'] } } };
+    mocks.stream.mockResolvedValue({ history: [turn], answerMode: 'simple', originalAnswer: 'Source passage [1].' });
+    mocks.history.mockResolvedValue({ messages: [turn] });
+    const { result } = renderHook(() => useWorkspaceChats('student', profile.email));
+    await waitFor(() => expect(result.current.sessionsLoading).toBe(false));
+    expect(result.current.answerMode).toBe('original');
+    act(() => { result.current.setAnswerMode('simple'); result.current.setAnswerFormat('15'); result.current.setDocumentIds(['doc-1']); result.current.setChatInput('Explain learning'); });
+    await act(async () => result.current.sendMessage());
+    expect(mocks.stream.mock.calls[0][1]).toMatchObject({ answerMode: 'simple', answerFormat: '15', documentIds: ['doc-1'] });
+    expect(result.current.messages[0].originalAnswer).toBe('Source passage [1].');
+    await act(async () => result.current.openConversation('session-1'));
+    expect(result.current.messages[0].answerMode).toBe('simple');
+    expect(result.current.documentIds).toEqual(['doc-1']);
+    act(() => result.current.setDocumentIds([]));
+    await act(async () => result.current.openConversation('session-1'));
+    expect(result.current.documentIds).toEqual([]);
+    await act(async () => result.current.startNewConversation());
+    expect(result.current.documentIds).toBeNull();
+    expect(result.current.messages).toEqual([]);
   });
 });

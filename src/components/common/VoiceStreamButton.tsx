@@ -13,6 +13,8 @@ interface VoiceStreamButtonProps {
   /** Conversation the server keeps the history for. */
   sessionId: string | null;
   answerFormat: '5' | '10' | '15';
+  answerMode?: 'original' | 'simple';
+  documentIds?: string[] | null;
   workspace?: WorkspaceMode;
   task?: WorkspaceTask;
   /** Called with the server's answer, including the updated history. */
@@ -48,6 +50,8 @@ const BARS = 5;
 export const VoiceStreamButton: React.FC<VoiceStreamButtonProps> = ({
   sessionId,
   answerFormat,
+  answerMode = 'original',
+  documentIds = null,
   workspace = 'student',
   task = 'answer',
   onAnswer,
@@ -132,7 +136,7 @@ export const VoiceStreamButton: React.FC<VoiceStreamButtonProps> = ({
         setNotice('Interrupted. Listening for your next question.');
       },
       onError: (message) => setNotice(message),
-    }, workspace, task);
+    }, workspace, task, answerMode, documentIds);
 
     clientRef.current = client;
 
@@ -143,7 +147,7 @@ export const VoiceStreamButton: React.FC<VoiceStreamButtonProps> = ({
     // `sessionId` identity is the conversation; a format change applies to the
     // next turn and must not tear down an open call.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [sessionId, workspace, task]);
+  }, [sessionId, workspace, task, answerMode, documentIds]);
 
   // The mark selector applies to the next turn without reconnecting.
   useEffect(() => {

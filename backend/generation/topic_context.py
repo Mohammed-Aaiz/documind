@@ -18,8 +18,279 @@ from sqlalchemy import text
 from chat.rag import SourceChunk, coerce_heading_path
 
 MAX_CONTEXT_BYTES = 128_000
+_MAX_EXAMPLE_BRANCHES = 12
 
 _FORM_WORDS = frozenset("explain describe define discuss compare contrast evaluate what which how why with the a an of and or is are in for to its their following neat diagram diagrams draw sketch illustrate marks mark detail detailed working principle operation construction conversion".split())
+
+_DIAGRAM_FORMAT = re.compile(r"\b(?:with|using)\s+(?:(?:a|an|neat|labelled|labeled|clear)\s+){0,4}diagrams?\b", re.I)
+_EXPLAIN_SUBJECT = re.compile(r"\s*[,;:]?\s*(?:explain|describe)\s+(?:the\s+)?([\w-]+(?:\s+[\w-]+){0,5})[?.!]?\s*", re.I)
+_BROAD_TOPIC_TERMS = frozenset("energy power system technology process method resource design application conversion".split())
+_COUNT_WORDS = {name: i for i, name in enumerate(
+    "one two three four five six seven eight nine ten eleven twelve".split(), 1
+)}
+_EXAMPLE_REQUEST = re.compile(
+    r"^\s*(?:(?:explain|describe|identify|list|name|give|state)\s+)+(?:any\s+)?"
+    r"(\d{1,2}|" + "|".join(_COUNT_WORDS) + r")\s+"
+    r"(?:examples?|types?|forms?|kinds?|categories)\s+of\s+(?:the\s+)?"
+    r"([\w-]+(?:\s+[\w-]+){0,7})[?.!]?\s*$", re.I,
+)
+
+
+def _example_request(question: str) -> tuple[int, str] | None:
+    match = _EXAMPLE_REQUEST.fullmatch(_DIAGRAM_FORMAT.sub(" ", question))
+    if not match:
+        return None
+    count_text, subject = match.groups()
+    count = int(count_text) if count_text.isdecimal() else _COUNT_WORDS[count_text.casefold()]
+    return (count, " ".join(subject.casefold().split())) if count else None
+
+
+def requested_examples(question: str) -> int | None:
+    """Return the explicit number of separate examples or types requested."""
+    request = _example_request(question)
+    return request[0] if request else None
+
+
+def example_subject(question: str) -> str | None:
+    request = _example_request(question)
+    return request[1] if request else None
+
+
+def explanation_subject(question: str) -> str | None:
+    """Find the standalone subject of a direct explanation, ignoring its drawing format."""
+    match = _EXPLAIN_SUBJECT.fullmatch(_DIAGRAM_FORMAT.sub(" ", question))
+    if not match:
+        return None
+    subject = match.group(1).strip().casefold()
+    terms = _normalized_terms(subject)
+    if terms & {"and", "or", "versus", "vs", "working", "principle", "difference", "diagram"}:
+        return None
+    return subject if terms - _BROAD_TOPIC_TERMS else None
+
+
+def _heading_subject(label: str) -> str:
+    # Some PDF running headers are split across two blocks and attach a bare
+    # continuation word to the first real heading on the page.
+    return " ".join(re.sub(r"^\s*conversion\s*\n", "", label, flags=re.I).casefold().split()).rstrip(": ")
+
+
+_EXPLANATION_SECTION = text(r"""
+WITH anchor AS (
+ SELECT c.document_id,c.chunk_index,c.page
+ FROM document_chunks seed
+ JOIN documents d ON d.id=seed.document_id
+ JOIN document_chunks c ON c.document_id=d.id
+ WHERE seed.id=CAST(:seed_id AS uuid) AND d.user_id=CAST(:user_id AS uuid)
+   AND c.element_type='heading' AND c.chunk_index<=seed.chunk_index
+   AND c.content=:heading
+ ORDER BY c.chunk_index DESC LIMIT 1
+)
+SELECT c.id::text,c.document_id::text,c.content,c.page,c.heading_path,c.section,
+       c.element_type,c.token_count,c.chunker_version,c.chunk_index
+FROM anchor a JOIN document_chunks c ON c.document_id=a.document_id
+WHERE c.chunk_index>=a.chunk_index
+ORDER BY c.chunk_index,c.id LIMIT 240
+""")
+
+
+# A direct child heading sharing the category's final word can identify a
+# subtype (for example, Solar Energy under Renewable Energy). This lexical
+# cue is heuristic; explicit source membership or an examples heading gives
+# stronger evidence, and names without the shared word need that evidence.
+_EXAMPLE_SECTIONS = text(r"""
+WITH scoped AS (
+ SELECT c.id,c.document_id,c.chunk_index,c.content,c.page,c.heading_path,c.section,
+        c.element_type,c.token_count,c.chunker_version,d.name AS document_name,
+        ARRAY(SELECT trim(trailing ': ' from lower(regexp_replace(
+            regexp_replace(btrim(value), '^(conversion[ \t]*\n\s*|[0-9]+[.)]\s*)', '', 'i'), '\s+', ' ', 'g')))
+              FROM jsonb_array_elements_text(CASE WHEN jsonb_typeof(c.heading_path::jsonb)='array'
+                        THEN c.heading_path::jsonb ELSE '[]'::jsonb END)) AS labels
+ FROM documents d JOIN document_chunks c ON c.document_id=d.id
+ WHERE d.user_id=CAST(:user_id AS uuid) AND d.embedding_status='ready'
+   AND d.status IN ('ready','partial')
+   AND (CAST(:document_ids AS jsonb)='null'::jsonb OR d.id::text IN (
+     SELECT value FROM jsonb_array_elements_text(CASE WHEN jsonb_typeof(CAST(:document_ids AS jsonb))='array'
+               THEN CAST(:document_ids AS jsonb) ELSE '[]'::jsonb END)))
+), structural_members AS (
+ SELECT c.*, branch.depth, branch.priority,
+        c.labels[branch.depth] AS child, c.labels[1:branch.depth] AS branch_path
+ FROM scoped c
+ CROSS JOIN LATERAL (
+   SELECT CASE WHEN c.labels[p.i+1] IN ('examples','types','kinds','forms','categories',
+                  'examples of ' || :subject, 'types of ' || :subject, 'kinds of ' || :subject,
+                  'forms of ' || :subject, 'categories of ' || :subject)
+                 THEN p.i+2 ELSE p.i+1 END AS depth,
+          CASE WHEN c.labels[p.i]<>:subject OR
+                    c.labels[p.i+1] IN ('examples','types','kinds','forms','categories',
+                       'examples of ' || :subject, 'types of ' || :subject, 'kinds of ' || :subject,
+                       'forms of ' || :subject, 'categories of ' || :subject)
+               THEN 0 ELSE 2 END AS priority
+   FROM generate_subscripts(c.labels,1) p(i)
+   WHERE c.labels[p.i] IN (:subject, 'examples of ' || :subject, 'types of ' || :subject,
+                         'forms of ' || :subject, 'kinds of ' || :subject, 'categories of ' || :subject)
+     AND p.i<cardinality(c.labels)
+   ORDER BY p.i LIMIT 1
+ ) branch
+ WHERE c.element_type NOT IN ('header','footer')
+), explicitly_named AS (
+ SELECT DISTINCT c.document_id,c.labels[1:p.i] AS branch_path,p.i AS depth,c.labels[p.i] AS child
+ FROM scoped c
+ CROSS JOIN LATERAL regexp_split_to_table(c.content, '\n[ \t]*\n') paragraph(body)
+ CROSS JOIN LATERAL regexp_match(
+    regexp_replace(btrim(paragraph.body), '\s+', ' ', 'g'), :membership_pattern, 'i') member(parts)
+ CROSS JOIN LATERAL generate_subscripts(c.labels,1) p(i)
+ WHERE c.labels[p.i]=lower(btrim(member.parts[1]))
+   AND c.labels[p.i] !~ '\m(and|or|versus)\M'
+   AND c.element_type NOT IN ('header','footer')
+   AND position(split_part(:subject, ' ', 1) in lower(c.content))>0
+), explicit_members AS (
+ SELECT c.*, member.depth, 1 AS priority,member.child,member.branch_path
+ FROM explicitly_named member JOIN scoped c ON c.document_id=member.document_id
+                                   AND c.labels[1:member.depth]=member.branch_path
+ WHERE c.element_type NOT IN ('header','footer')
+), named AS (
+ SELECT DISTINCT ON(document_id,id,branch_path) * FROM (
+    SELECT * FROM structural_members UNION ALL SELECT * FROM explicit_members
+ ) branches ORDER BY document_id,id,branch_path,priority
+), eligible AS (
+ SELECT * FROM named
+ WHERE (priority < 2 OR (priority = 2 AND child LIKE '% ' || split_part(:subject, ' ', array_length(string_to_array(:subject, ' '), 1))))
+   AND child IS NOT NULL AND child<>:subject AND char_length(child) BETWEEN 2 AND 100
+   AND child !~ '[.!?]$'
+   AND child !~ '^(definitions?|introductions?|overview|working|principles?|mechanisms?|characteristics|features|advantages|disadvantages|benefits|limitations|applications|history|background|conclusions?|summary|references|factors)(\M|$)'
+   AND child NOT IN ('examples','types','kinds','forms','categories')
+), branch_options AS (
+ SELECT document_id,branch_path,child,MIN(priority) AS priority,MIN(chunk_index) AS first_index
+ FROM eligible GROUP BY document_id,branch_path,child
+ HAVING bool_or(element_type IS DISTINCT FROM 'heading' OR cardinality(labels)>depth)
+), deduplicated AS (
+ SELECT DISTINCT ON(child) * FROM branch_options ORDER BY child,priority,document_id,first_index
+), chosen AS (
+ SELECT * FROM deduplicated ORDER BY priority,document_id,first_index,child LIMIT :cluster_limit
+), bounded AS (
+ SELECT source.id::text,source.document_id::text,source.document_name,source.chunk_index,source.content,
+        source.page,source.heading_path,source.section,source.element_type,source.token_count,source.chunker_version,
+        c.document_id::text || ':' || c.first_index::text || ':' || 'example' AS group_id,
+        c.priority,c.first_index,
+        sum(octet_length(source.content)) OVER (PARTITION BY c.document_id,c.branch_path
+            ORDER BY source.chunk_index,source.id) AS used_bytes
+ FROM chosen c JOIN eligible source ON source.document_id=c.document_id AND source.branch_path=c.branch_path
+)
+SELECT * FROM bounded WHERE used_bytes<=:per_cluster_bytes
+ORDER BY priority,document_id,first_index,chunk_index,id
+""")
+
+
+def _explanation_rows(rows: Sequence[Any], subject: str) -> list[dict]:
+    """Keep a contiguous run of pages with subject evidence in their headings."""
+    pages: dict[int, list[dict]] = {}
+    for row in rows:
+        item = dict(row._mapping) if hasattr(row, "_mapping") else dict(row)
+        pages.setdefault(item["page"], []).append(item)
+    terms = _normalized_terms(subject) - _BROAD_TOPIC_TERMS
+    aliases: set[str] = set()
+    recovered: list[dict] = []
+    section_roots: set[str] = {subject}
+    for items in pages.values():
+        # Validate continuity using nearby real subject labels on each page.
+        # Numeric steps, long false headings and repeated running headers
+        # cannot independently establish that a different page is on topic.
+        labels = [line for item in items if item["element_type"] == "heading"
+                  for line in [_heading_subject(item["content"])]
+                  if 1 <= len(line.split()) <= 24 and not line.startswith(("[date]", "module "))]
+        # Matching paths preserve continuity on text-only continuation pages.
+        # A separately extracted subtype can also establish its own root when
+        # the page has a named heading tied to a distinctive term or alias.
+        label_terms = {label: _normalized_terms(label) for label in labels}
+        matching = [label for label, words in label_terms.items() if (terms <= words or aliases & words)
+                    and not re.search(r"[,;]|\b(?:and|or|versus|compared to|unlike)\b", label)]
+        path_match = any(
+            _heading_subject(label) in section_roots
+            for item in items for label in (coerce_heading_path(item.get("heading_path")) or ())
+        )
+        if recovered and not matching and not path_match:
+            break
+        section_roots.update(matching)
+        for item in items:
+            body = item["content"].strip()
+            if item["element_type"] in ("header", "footer") or re.match(r"(?i)^(?:\[date\]|module\s+\d+$)", body):
+                continue
+            if body.casefold() == "conversion":
+                continue
+            path = coerce_heading_path(item.get("heading_path")) or ()
+            title = _heading_subject(body)
+            if (recovered and item["element_type"] == "heading" and len(path) == 1
+                    and _heading_subject(path[0]) == title and title not in section_roots
+                    and 1 <= len(title.split()) <= 12 and not re.search(r"[.!?]$|^\d+[.)]", title)):
+                # A new standalone heading on the same page is a boundary
+                # too. An incidental mention in its body cannot reopen it.
+                return recovered
+            recovered.append(item)
+        for item in items:
+            # Only adopt explicitly parenthesized abbreviations from a named
+            # heading where this page actually introduces the requested topic.
+            body = item["content"]
+            if item["element_type"] == "heading" and _heading_subject(body) in matching:
+                aliases.update(re.findall(r"\(([A-Z][A-Z0-9]{1,8})\)", body))
+        aliases = {alias.casefold() for alias in aliases}
+    return recovered
+
+
+async def expand_example_context(db, user_id: str, question: str,
+                                 seeds: Sequence[SourceChunk], *,
+                                 document_ids: Sequence[str] | None = None,
+                                 max_bytes: int = MAX_CONTEXT_BYTES) -> tuple[list[SourceChunk], dict]:
+    """Recover separate stated children of the requested parent in exact scope.
+
+    Recover siblings from recorded heading ancestry or a positive membership
+    definition naming the source heading. Divide the byte budget so later
+    examples still have room when the first source section is long.
+    """
+    request = _example_request(question)
+    if not request:
+        return list(seeds), {"status": "not_requested"}
+    count, subject = request
+    limit = min(count, _MAX_EXAMPLE_BRANCHES)
+    name = re.escape(subject).replace(r"\ ", " ")
+    # Flat documents can state a membership explicitly in a positive
+    # definition. Its subject must match an indexed heading exactly. A mere
+    # category mention, contrast, hypothetical or negation cannot qualify it.
+    membership_pattern = (
+        r"^\s*([^.!?:;]{2,96}?)\s+(?:is|are)\s+(?:a|an)\s+"
+        r"(?:form|type|kind|source|example)\s+of\s+" + name
+        + r"(?:[.!,;:]|\s+(?:that|which|derived|harnessed|produced|generated|from|by|using|captured|obtained)\M|\s*$)"
+    )
+    async with db.begin_nested():
+        result = await db.execute(_EXAMPLE_SECTIONS, {
+            "subject": subject, "user_id": str(user_id), "cluster_limit": limit,
+            "membership_pattern": membership_pattern,
+            "document_ids": json.dumps(list(document_ids) if document_ids is not None else None),
+            "per_cluster_bytes": max_bytes // limit,
+        })
+        rows = result.fetchall()
+
+    existing = {str(seed.chunk_id): seed for seed in seeds}
+    groups = set()
+    clustered = []
+    for raw in rows:
+        row = dict(raw._mapping) if hasattr(raw, "_mapping") else dict(raw)
+        chunk_id = str(row["id"])
+        group = str(row["group_id"])
+        groups.add(group)
+        source = existing.get(chunk_id) or SourceChunk(
+            chunk_id, row["content"], 0.0, str(row["document_id"]), row["document_name"], row["page"],
+            heading_path=coerce_heading_path(row.get("heading_path")), section=row.get("section"),
+            element_type=row.get("element_type"), token_count=row.get("token_count"),
+            chunker_version=row.get("chunker_version"), retrieval_path="section",
+        )
+        clustered.append(replace(source, topic_context_id=group, topic_context_kind="adaptive_topic",
+                                 topic_context_complete=False, chunk_index=row["chunk_index"]))
+    # No fallback labels are synthesized from loosely related semantic hits.
+    # Those hits may remain inspectable, but cannot count as examples.
+    values = clustered or list(seeds)
+    return values, {"status": "available" if groups else "unavailable", "strategy": "adaptive_examples",
+                    "requestedExamples": count, "supportedExampleClusters": len(groups),
+                    "groups": len(groups), "returnedChunks": len(values), "maxBytes": max_bytes}
 
 _NAMED_ANCHORS = text("""
 WITH subjects AS (
@@ -298,6 +569,7 @@ def assemble_topic_context(seeds: Sequence[SourceChunk], rows: Sequence[Any], *,
                 heading_path=coerce_heading_path(row.get("heading_path")), section=row.get("section"),
                 element_type=row.get("element_type"), token_count=row.get("token_count"),
                 chunker_version=row.get("chunker_version"), retrieval_path="section")
+            source = replace(source, chunk_index=row.get("chunk_index"))
             group.append(source)
             seen.add(cid)
             used_bytes += size
@@ -322,6 +594,8 @@ async def expand_topic_context(db, user_id: str, seeds: Sequence[SourceChunk], *
                                max_bytes: int = MAX_CONTEXT_BYTES) -> tuple[list[SourceChunk], dict]:
     """Fetch candidate sections in one database round trip, bounded by bytes."""
     ids, topic_paths, window_subjects = [], {}, {}
+    subject = explanation_subject(question)
+    focus: tuple[str, str] | None = None
     for seed in seeds:
         if getattr(seed, "evidence_kind", "chunk") != "chunk":
             continue
@@ -329,6 +603,10 @@ async def expand_topic_context(db, user_id: str, seeds: Sequence[SourceChunk], *
             identifier = str(uuid.UUID(str(seed.chunk_id)))
             ids.append(identifier)
             path = coerce_heading_path(getattr(seed, "heading_path", None))
+            if subject and focus is None:
+                anchor = next((label for label in (path or ()) if _heading_subject(label) == subject), None)
+                if anchor:
+                    focus = (identifier, anchor)
             selected = select_topic_heading_path(question, path)
             if selected:
                 topic_paths[identifier] = selected
@@ -346,4 +624,36 @@ async def expand_topic_context(db, user_id: str, seeds: Sequence[SourceChunk], *
                                           "window_subjects": json.dumps(window_subjects),
                                           "user_id": str(user_id), "max_bytes": max_bytes})
         rows = result.fetchall()
-    return assemble_topic_context(seeds, rows, max_bytes=max_bytes)
+    expanded, status = assemble_topic_context(seeds, rows, max_bytes=max_bytes)
+    if not focus or not subject:
+        return expanded, status
+    async with db.begin_nested():
+        result = await db.execute(_EXPLANATION_SECTION, {"seed_id": focus[0], "heading": focus[1],
+                                                          "user_id": str(user_id)})
+        focused_rows = _explanation_rows(result.fetchall(), subject)
+    if not focused_rows:
+        return expanded, status
+    by_id = {str(item.chunk_id): item for item in expanded}
+    focused = []
+    used_bytes = 0
+    group = f"{focused_rows[0]['document_id']}:{focused_rows[0]['chunk_index']}:explanation"
+    document = next(seed for seed in seeds if str(seed.chunk_id) == focus[0])
+    for row in focused_rows:
+        size = len(row["content"].encode("utf-8"))
+        if used_bytes + size > max_bytes:
+            break
+        used_bytes += size
+        chunk_id = str(row["id"])
+        chunk = by_id.get(chunk_id) or SourceChunk(
+            chunk_id, row["content"], 0.0, str(row["document_id"]), document.document_name,
+            row["page"], heading_path=coerce_heading_path(row.get("heading_path")),
+            section=row.get("section"), element_type=row.get("element_type"),
+            token_count=row.get("token_count"), chunker_version=row.get("chunker_version"),
+            retrieval_path="section")
+        focused.append(replace(chunk, topic_context_id=group, topic_context_kind="focused_section",
+                               topic_context_complete=False, chunk_index=row["chunk_index"]))
+    if not any(item.element_type != "heading" and item.content.strip() for item in focused):
+        return expanded, status
+    return focused, {"status": "partial", "strategy": "focused_explanation", "groups": 1,
+                     "completeGroups": 0, "focusedChunks": len(focused), "returnedChunks": len(focused),
+                     "maxBytes": max_bytes}

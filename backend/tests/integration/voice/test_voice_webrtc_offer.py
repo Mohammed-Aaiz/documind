@@ -201,6 +201,14 @@ async def test_real_offer_answers_with_an_audio_media_section(
         assert pc.remoteDescription is not None
         assert pc.remoteDescription.type == "answer"
         assert "m=application" in body["sdp"]
+        # Complete negotiation before teardown; otherwise aiortc's scheduled
+        # connection coroutine can start after its transport has been closed.
+        deadline = asyncio.get_running_loop().time() + 10
+        while pc.connectionState not in ("connected", "failed", "closed"):
+            assert asyncio.get_running_loop().time() < deadline, "ICE handshake timed out"
+            await asyncio.sleep(0.05)
+        assert pc.connectionState == "connected"
+
 
         # The session is live and owned by the authenticated user.
         sessions = [

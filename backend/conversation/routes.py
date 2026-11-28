@@ -10,6 +10,7 @@ import json
 import logging
 import math
 from typing import Literal
+from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from fastapi.responses import StreamingResponse
@@ -19,7 +20,6 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from auth.dependencies import CurrentUser
 from chat.routes import SourceOut
 from generation.types import AnswerFormat, GenerationUnavailableError
-from generation.providers import probe_provider
 from orchestration.service import (
     ConversationSessionNotFound, SessionBusyError, answer_with_memory,
     clear_conversation, conversation_history, conversation_status,
@@ -32,6 +32,7 @@ logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/conversation", tags=["conversation"])
 Workspace = Literal["student", "research"]
 ConversationTask = Literal["answer", "explain", "revision", "practice", "synthesis", "comparison", "critique", "gaps"]
+AnswerMode = Literal["original", "simple"]
 MAX_QUESTION_CHARS = 2000
 
 
@@ -56,6 +57,8 @@ class AskConversationRequest(BaseModel):
     answerFormat: str = Field(default="10", max_length=2)
     workspace: Workspace = "student"
     task: ConversationTask = "answer"
+    answerMode: AnswerMode = "original"
+    documentIds: list[UUID] | None = Field(default=None, max_length=100)
 
 
 class ConversationAnswerResponse(BaseModel):
@@ -64,6 +67,10 @@ class ConversationAnswerResponse(BaseModel):
     task: str = "answer"
     question: str
     answer: str
+    answerMode: AnswerMode = "original"
+    originalAnswer: str = ""
+    simplificationStatus: str = "not_requested"
+    evidenceSelection: dict = Field(default_factory=dict)
     engine: str
     model: str
     hosted: bool = False
@@ -121,6 +128,10 @@ def serialize_answer(answer) -> ConversationAnswerResponse:
     return ConversationAnswerResponse(
         sessionId=answer.session_id, workspace=getattr(answer, "workspace", "student"),
         task=getattr(answer, "task", "answer"), question=answer.question, answer=answer.answer,
+        answerMode=getattr(answer, "answer_mode", "original"),
+        originalAnswer=getattr(answer, "original_answer", ""),
+        simplificationStatus=getattr(answer, "simplification_status", "not_requested"),
+        evidenceSelection=getattr(answer, "evidence_selection", {}),
         engine=answer.engine, model=answer.model, hosted=getattr(answer, "hosted", False),
         marks=answer.marks, answerFormat=str(answer.marks), verification=answer.verification,
         warnings=answer.warnings, sources=sources,
@@ -171,13 +182,21 @@ def _turn_arguments(body: AskConversationRequest, user_id: str, session_id: str)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail="Invalid conversation or answer format") from exc
     return dict(user_id=user_id, session_id=session_id, question=question, top_k=body.topK,
-                answer_format=body.answerFormat, workspace=body.workspace, task=body.task)
+                answer_format=body.answerFormat, workspace=body.workspace, task=body.task,
+                answer_mode=body.answerMode,
+                document_ids=None if body.documentIds is None else list(dict.fromkeys(str(value) for value in body.documentIds)))
 
 
 @router.get("/status")
 async def get_conversation_status(current_user: CurrentUser) -> dict:
     result = await conversation_status()
-    result["conversationModel"] = await probe_provider()
+    # The provider describes optional simplification, not original-source availability.
+    # Source availability still depends on authorized indexed document evidence.
+    result["answerModes"] = {
+        "original": {"requiresProvider": False},
+        "simple": {"requiresProvider": True},
+    }
+    result["defaultAnswerMode"] = "original"
     return result
 
 

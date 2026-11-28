@@ -15,9 +15,17 @@ env/
 # Provisioned models (mounted read-only at /app/models) and experiments
 models/
 phases/
+embeddings/assets/minilm/
+embeddings/assets/reranker/
+embeddings/assets/bge-small-en-v1.5/
 
 # Uploaded/runtime data
 uploads/
+.pgdata/
+backend/
+gen_ask_tmp.json
+live5.json
+live15.json
 *.sqlite
 *.sqlite3
 

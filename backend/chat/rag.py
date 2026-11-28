@@ -147,6 +147,7 @@ class SourceChunk:
     topic_context_id: str | None = None
     topic_context_complete: bool | None = None
     topic_context_kind: str | None = None
+    chunk_index: int | None = None  # persisted document reading order when available
     # Request-time neural rank; cosine score remains a separate measurement.
     rerank_position: int | None = None
 
@@ -192,9 +193,11 @@ async def retrieve_chunks(
     user_id: str,
     query: str,
     top_k: int = 5,
-    *, iterative_scan: bool = False,
+    *, iterative_scan: bool = False, document_ids: Sequence[str] | None = None,
 ) -> list[SourceChunk]:
     """Retrieve the most relevant chunks from the user's documents."""
+    if document_ids is not None and not document_ids:
+        return []
     # CPU embedding must not block voice frames, status requests or cancellation
     # on the event loop while retrieval is running.
     try:
@@ -235,6 +238,7 @@ async def retrieve_chunks(
         " FROM document_chunks dc"
         " JOIN documents d ON d.id = dc.document_id"
         " WHERE d.user_id = :user_id"
+        "   AND (CAST(:document_ids AS uuid[]) IS NULL OR dc.document_id = ANY(CAST(:document_ids AS uuid[])))"
         "   AND d.embedding_status = 'ready'"
         "   AND d.embedding_model = ANY(CAST(:embedding_models AS text[]))"
         "   AND dc.embedding IS NOT NULL"
@@ -244,7 +248,7 @@ async def retrieve_chunks(
 
     result = await db.execute(
         search_sql,
-        {"embedding": emb_str, "user_id": user_id, "top_k": top_k, "embedding_models": list(embedding_models)},
+        {"embedding": emb_str, "user_id": user_id, "top_k": top_k, "embedding_models": list(embedding_models), "document_ids": list(document_ids) if document_ids is not None else None},
     )
     rows = result.fetchall()
 
@@ -297,6 +301,7 @@ def fuse_search_candidates(
 
 async def retrieve_hybrid_chunks(
     db: AsyncSession, user_id: str, query: str, top_k: int = 5, *, candidate_limit: int | None = None,
+    document_ids: Sequence[str] | None = None,
 ) -> list[SourceChunk]:
     """Bounded dense + PostgreSQL full-text retrieval for the product path.
 
@@ -304,10 +309,13 @@ async def retrieve_hybrid_chunks(
     GIN expression index is a separate migration before large-corpus deployment.
     This is PostgreSQL text ranking, not BM25 or a neural reranker.
     """
+    if document_ids is not None and not document_ids:
+        return []
     limit = max(1, min(int(top_k), 20))
     output_limit = min(32, max(limit, int(candidate_limit))) if candidate_limit is not None else limit
     candidate_k = min(40, max(20, limit * 3, output_limit))
-    dense = await retrieve_chunks(db, user_id, query, top_k=candidate_k, iterative_scan=True)
+    scope = {"document_ids": document_ids} if document_ids is not None else {}
+    dense = await retrieve_chunks(db, user_id, query, top_k=candidate_k, iterative_scan=True, **scope)
     try:
         # A failure leaves the surrounding answering transaction usable.
         async with db.begin_nested():
@@ -318,10 +326,11 @@ async def retrieve_hybrid_chunks(
                 FROM document_chunks dc JOIN documents d ON d.id = dc.document_id
                 CROSS JOIN (SELECT websearch_to_tsquery('english', :query) AS terms) search_query
                 WHERE d.user_id = :user_id AND d.embedding_status = 'ready'
+                  AND (CAST(:document_ids AS uuid[]) IS NULL OR dc.document_id = ANY(CAST(:document_ids AS uuid[])))
                   AND to_tsvector('english', dc.content) @@ search_query.terms
                 ORDER BY ts_rank_cd(to_tsvector('english', dc.content), search_query.terms) DESC, dc.id
                 LIMIT :candidate_k
-            """), {"query": query, "user_id": user_id, "candidate_k": candidate_k})
+            """), {"query": query, "user_id": user_id, "candidate_k": candidate_k, "document_ids": list(document_ids) if document_ids is not None else None})
             rows = result.fetchall()
     except DBAPIError:
         logging.getLogger(__name__).warning("Full-text retrieval unavailable; retaining dense results")

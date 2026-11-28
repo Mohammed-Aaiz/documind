@@ -1,4 +1,4 @@
-import React, { createContext, useContext, useState, useCallback, useEffect } from 'react';
+import React, { createContext, useContext, useState, useCallback, useEffect, useRef } from 'react';
 import { apiGetSettings, apiPatchSettings, ApiSettings } from '../lib/api';
 import { useAuth } from './AuthContext';
 
@@ -122,8 +122,9 @@ function describeFailure(err: unknown, action: 'load' | 'save'): string {
 
 const SettingsContext = createContext<SettingsContextType | undefined>(undefined);
 
-export const SettingsProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
-  const { isAuthenticated } = useAuth();
+export const SettingsProvider: React.FC<{ children: React.ReactNode; enabled?: boolean }> = ({ children, enabled = true }) => {
+  const { isAuthenticated, user } = useAuth();
+  const loadedUser = useRef<string | null>(null);
 
   const [settings, setSettings] = useState<PersistedSettings>(defaults);
   /** Last values the server confirmed; `discardChanges` returns to these. */
@@ -134,22 +135,25 @@ export const SettingsProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   const [saveError, setSaveError] = useState<string | null>(null);
 
   // -------------------------------------------------------------------------
-  // Load the user's persisted settings once the session is authenticated.
+  // Load once the signed-in user opens Settings. Keep the draft across routes.
   // -------------------------------------------------------------------------
   useEffect(() => {
-    let cancelled = false;
-
     if (!isAuthenticated) {
+      loadedUser.current = null;
       setLoadState('unavailable');
       setLoadError('Not signed in.');
       return;
     }
+    if (!enabled || loadedUser.current === user.email) return;
+    let cancelled = false;
+    setLoadState('loading');
 
     async function loadSettings() {
       try {
         const apiSettings = await apiGetSettings();
         if (cancelled) return;
         const loaded = apiToSettings(apiSettings);
+        loadedUser.current = user.email;
         setSettings(loaded);
         setSaved(loaded);
         setLoadState('ready');
@@ -165,7 +169,7 @@ export const SettingsProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     return () => {
       cancelled = true;
     };
-  }, [isAuthenticated]);
+  }, [enabled, isAuthenticated, user.email]);
 
   /** Any edit invalidates a previous "saved" claim. */
   const markEdited = useCallback(() => {

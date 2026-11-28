@@ -90,6 +90,13 @@ class ReliabilitySourceRef(BaseModel):
     rowIndex: int | None = None        # 0-based row index (header row is 0)
     headerRepeated: bool | None = None # whether content embeds the header row
 
+    # Source-linked graph and visual provenance, absent in older snapshots.
+    knowledgeGraphPath: str | None = None
+    knowledgeGraphHops: int | None = None
+    knowledgeGraphPredicate: str | None = None
+    knowledgeGraphQuote: str | None = None
+    spatialRegions: list[dict] | None = None
+
 
 class ReliabilityQueryData(BaseModel):
     question: str
@@ -178,6 +185,11 @@ async def get_last_query_reliability(
             tableElementId=s.get("tableElementId"),
             rowIndex=s.get("rowIndex"),
             headerRepeated=s.get("headerRepeated"),
+            knowledgeGraphPath=s.get("knowledgeGraphPath"),
+            knowledgeGraphHops=s.get("knowledgeGraphHops"),
+            knowledgeGraphPredicate=s.get("knowledgeGraphPredicate"),
+            knowledgeGraphQuote=s.get("knowledgeGraphQuote"),
+            spatialRegions=s.get("spatialRegions"),
         )
         for s in sources
     ]

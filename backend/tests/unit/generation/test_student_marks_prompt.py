@@ -16,6 +16,22 @@ def _source():
     )
 
 
+def test_multipart_priority_promotes_the_passage_that_matches_each_part():
+    from generation.provider_prompt import prioritize_question_parts
+
+    def chunk(identifier, content, group):
+        return SourceChunk(identifier, content, .8, "doc", "biology.pdf", 1,
+                           topic_context_id=group, topic_context_kind="section_window")
+
+    sources = [
+        chunk("generic", "This chapter introduces plant functions.", "plant"),
+        chunk("photo", "Photosynthesis captures light to make sugar.", "plant"),
+        chunk("resp", "Respiration releases energy from sugar.", "cell"),
+    ]
+    ordered = prioritize_question_parts(sources, ("photosynthesis", "respiration"))
+    assert [source.chunk_id for source in ordered[:2]] == ["photo", "resp"]
+
+
 def _prepare(question, marks, *, workspace="student"):
     return prepare_prompt(question, [_source()], [], workspace=workspace, task="answer",
                           answer_format=marks, context_tokens=20000)

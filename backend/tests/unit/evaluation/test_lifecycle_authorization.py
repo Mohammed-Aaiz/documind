@@ -1,24 +1,37 @@
-"""Step 1.6K: pure authorization guards and source-only operation ordering.
+"""Gate behaviour under the connection-bound lifecycle authority.
 
-No provisioning, create/drop, cleanup, runner main or E2E function is invoked.
-All proof objects are constructed data, not valid authorization. Creation,
-evidence issuance, row cleanup and deletion remain blocked until an enforceable
-external lifecycle authority exists. Source checks are not runtime DB evidence.
-Application resolvers, subprocesses and sockets are patched; no .env is read.
+These tests are database-free.  They never open a socket, a subprocess or a
+server session: the authority's *probe* is the only place a connection is made,
+and it is replaced here, so what is exercised is the gate's own decision
+procedure around it.
+
+Two properties are tested, and they are different:
+
+* **Fail-closed.**  When no connection can be verified (probe raises, or returns
+  no identity) every create, drop and row-cleanup gate refuses.  A URL, an
+  environment variable, a database name, an "it does not exist" claim and a
+  Python proof object authorize nothing.
+* **No caller-side shortcut.**  The gate's URL and name rules run first and
+  refuse without consulting the probe at all; ``proof`` is carried, never
+  consulted.  A verdict from the probe is the *only* thing that can authorize,
+  and it is re-obtained on every call.
+
+The verdict rules themselves (superuser, CREATEDB, ownership, reachability) are
+tested in ``test_lifecycle_authority.py``.
 """
 
 from __future__ import annotations
 
 import ast
 from pathlib import Path
-import subprocess
 import socket
-from types import SimpleNamespace
+import subprocess
 
 import pytest
 from sqlalchemy.engine import make_url
 
 from evaluation import isolation
+from evaluation import lifecycle_authority as authority_module
 from tests.fixtures import integration_db as idb
 
 APPLICATION = "postgresql+asyncpg://documind:app-secret@localhost:55433/documind"
@@ -37,69 +50,30 @@ _DESTRUCTIVE_PRIMITIVES = (
 
 
 def _forbidden(*args, **kwargs):
-    raise AssertionError("database, subprocess or destructive call attempted by a database-free test")
+    raise AssertionError("database, subprocess or socket call attempted by a database-free test")
 
 
 @pytest.fixture(autouse=True)
 def _no_io(monkeypatch):
+    """Keep the suite offline and make the probe fail closed unless a test says otherwise."""
     monkeypatch.delenv(idb.INTEGRATION_DATABASE_URL_ENV, raising=False)
     monkeypatch.setattr(idb, "application_database_url", lambda: APPLICATION)
     for name in _DESTRUCTIVE_PRIMITIVES:
-        monkeypatch.setattr(idb, name, _forbidden)
+        monkeypatch.setattr(idb, name, _forbidden, raising=False)
     monkeypatch.setattr(idb, "psql_value", _forbidden)
     monkeypatch.setattr(subprocess, "run", _forbidden)
     monkeypatch.setattr(socket, "create_connection", _forbidden)
     monkeypatch.setattr(isolation, "application_database_url", lambda **kw: APPLICATION)
 
+    def _no_connection(*args, **kwargs):
+        raise ConnectionRefusedError("no server in a database-free test")
+
+    monkeypatch.setattr(authority_module, "_probe", _no_connection)
+
 
 def _raises(match, callable_, *args, **kwargs):
     with pytest.raises(isolation.UnsafeEvaluationTarget, match=match):
         callable_(*args, **kwargs)
-
-
-# ---------------------------------------------------------------------------
-# Creation authorization: no proof, but an existing name and the app are refused
-# ---------------------------------------------------------------------------
-
-
-def test_creation_refuses_without_external_authority_even_for_a_free_name():
-    _raises(
-        "missing enforceable create authorization", isolation.assert_creation_authorized,
-        ISOLATED, operation="test create", application_url=APPLICATION, database_exists=False,
-    )
-
-
-def test_creation_refuses_an_existing_name():
-    _raises(
-        "already exists",
-        isolation.assert_creation_authorized,
-        ISOLATED,
-        operation="test create",
-        application_url=APPLICATION,
-        database_exists=True,
-    )
-
-
-def test_creation_refuses_the_application_database_even_when_the_name_is_free():
-    _raises(
-        "shares the database name",
-        isolation.assert_creation_authorized,
-        APPLICATION,
-        operation="test create",
-        application_url=APPLICATION,
-        database_exists=False,
-    )
-
-
-def test_creation_authorization_does_not_authorize_destruction():
-    _raises(
-        "no enforceable disposal boundary",
-        isolation.assert_disposal_authorized,
-        ISOLATED,
-        operation="test drop",
-        application_url=APPLICATION,
-        proof=None,
-    )
 
 
 def _source_body(path, name):
@@ -109,90 +83,68 @@ def _source_body(path, name):
     return ast.get_source_segment(text, node)
 
 
-def test_provisioning_creation_gate_precedes_database_and_socket_io():
-    body = _source_body(Path(idb.__file__), "provisioned_integration_database")
-    assert body.index("assert_isolated_target()") < body.index("_central_assert_creation_authorized(")
-    assert body.index("_central_assert_creation_authorized(") < body.index("postgres_available()")
-    assert body.index("_central_assert_creation_authorized(") < body.index("database_exists(name)")
-
-
-def test_create_primitive_requires_authority_before_sql():
-    body = _source_body(Path(idb.__file__), "_create_database")
-    assert body.index("_central_assert_creation_authorized(") < body.index("psql_value(")
-
-
-def test_isolated_fixture_requires_authority_before_reachability_probe():
-    body = _source_body(Path(idb.__file__), "isolated_database")
-    assert body.index("_central_assert_creation_authorized(") < body.index("require_postgres()")
-
-
-# ---------------------------------------------------------------------------
-# Proof lifecycle: open, reuse, duplicate, release
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.parametrize("dsn", [ISOLATED, OTHER, APPLICATION, "", "mysql://u:p@h/db"])
-def test_caller_cannot_issue_successful_creation_evidence(dsn):
-    _raises("no authorized creation lifecycle", isolation.record_created_database, dsn)
-
-
 def _constructed_proof(dsn=ISOLATED, lifecycle="caller-lifecycle"):
     return isolation.DisposalProof(isolation.database_identity(dsn), object(), lifecycle)
 
 
-@pytest.mark.parametrize("lifecycle", ["", "old-run", "new-run", "copied-run"])
-def test_proofs_cannot_be_reused_across_targets_or_lifecycles(lifecycle):
-    proof = _constructed_proof(lifecycle=lifecycle)
-    assert isolation._proof_is_live(proof) is False
-    for dsn in (ISOLATED, OTHER):
-        _raises(
-            "no enforceable disposal boundary", isolation.assert_disposal_authorized,
-            dsn, operation="drop", application_url=APPLICATION, proof=proof,
-        )
-    _raises("not live", isolation.release_database_proof, proof, operation="release")
+# ---------------------------------------------------------------------------
+# No verifiable connection: every gate refuses
+# ---------------------------------------------------------------------------
 
 
-def test_a_forged_proof_is_not_live_and_cannot_authorize():
-    forged = isolation.DisposalProof(isolation.database_identity(ISOLATED))
-    assert not isolation._proof_is_live(forged)
+def test_creation_refuses_when_no_connection_can_be_verified():
+    _raises(
+        "missing enforceable create authorization",
+        isolation.assert_creation_authorized,
+        ISOLATED,
+        operation="test create",
+        application_url=APPLICATION,
+        database_exists=False,
+    )
+
+
+def test_creation_refuses_an_existing_name_before_any_probe(monkeypatch):
+    calls: list[tuple] = []
+    monkeypatch.setattr(authority_module, "_probe", lambda *a, **k: calls.append(a) or {})
+    _raises(
+        "already exists",
+        isolation.assert_creation_authorized,
+        ISOLATED,
+        operation="test create",
+        application_url=APPLICATION,
+        database_exists=True,
+    )
+    assert calls == []
+
+
+def test_creation_refuses_the_application_database_before_any_probe(monkeypatch):
+    calls: list[tuple] = []
+    monkeypatch.setattr(authority_module, "_probe", lambda *a, **k: calls.append(a) or {})
+    _raises(
+        "shares the database name",
+        isolation.assert_creation_authorized,
+        APPLICATION,
+        operation="test create",
+        application_url=APPLICATION,
+        database_exists=False,
+    )
+    assert calls == []
+
+
+@pytest.mark.parametrize("proof", [None, _constructed_proof(), _constructed_proof(OTHER)])
+def test_disposal_refuses_without_a_verified_connection(proof):
     _raises(
         "no enforceable disposal boundary",
         isolation.assert_disposal_authorized,
         ISOLATED,
         operation="test drop",
         application_url=APPLICATION,
-        proof=forged,
+        proof=proof,
     )
 
 
-def test_copying_a_constructed_issuer_does_not_supply_authority():
-    real = _constructed_proof()
-    tampered = isolation.DisposalProof(real.identity, real._issuer, "")
-    assert not isolation._proof_is_live(tampered)
-
-
-def test_a_proof_object_that_is_not_a_disposal_proof_is_refused():
-    assert not isolation._proof_is_live({"identity": isolation.database_identity(ISOLATED)})
-
-
-# ---------------------------------------------------------------------------
-# Row cleanup: needs the open lifecycle's proof for the exact target; keeps it open
-# ---------------------------------------------------------------------------
-
-
-def test_row_cleanup_is_refused_without_a_proof():
-    _raises(
-        "no enforceable disposal boundary",
-        isolation.assert_row_cleanup_authorized,
-        ISOLATED,
-        operation="test cleanup",
-        application_url=APPLICATION,
-        proof=None,
-    )
-
-
-def test_row_cleanup_is_refused_for_a_proof_covering_another_database():
-    proof = _constructed_proof(OTHER)
+@pytest.mark.parametrize("proof", [None, _constructed_proof(), _constructed_proof(OTHER)])
+def test_row_cleanup_refuses_without_a_verified_connection(proof):
     _raises(
         "no enforceable disposal boundary",
         isolation.assert_row_cleanup_authorized,
@@ -203,114 +155,30 @@ def test_row_cleanup_is_refused_for_a_proof_covering_another_database():
     )
 
 
-def test_repeated_row_cleanup_requests_with_constructed_proof_remain_blocked():
-    proof = _constructed_proof()
-    for _ in range(2):
-        _raises(
-            "no enforceable disposal boundary", isolation.assert_row_cleanup_authorized,
-            ISOLATED, operation="test cleanup", application_url=APPLICATION, proof=proof,
+def test_the_refusal_names_the_boundary_that_could_not_be_established():
+    with pytest.raises(isolation.UnsafeEvaluationTarget) as raised:
+        isolation.assert_disposal_authorized(
+            ISOLATED, operation="test drop", application_url=APPLICATION
         )
-    assert isolation._proof_is_live(proof) is False
+    message = str(raised.value)
+    assert "no connection-bound authority could be established" in message
+    assert "ConnectionRefusedError" in message
+    # The refusal never echoes a credential.
+    assert "eval-secret" not in message
 
 
-def test_row_cleanup_remains_refused_after_invalid_release():
-    proof = _constructed_proof()
-    _raises("not live", isolation.release_database_proof, proof, operation="test drop")
+def test_row_cleanup_refuses_the_application_database_without_a_probe(monkeypatch):
+    calls: list[tuple] = []
+    monkeypatch.setattr(authority_module, "_probe", lambda *a, **k: calls.append(a) or {})
     _raises(
-        "no enforceable disposal boundary",
-        isolation.assert_row_cleanup_authorized,
-        ISOLATED,
-        operation="test cleanup",
-        application_url=APPLICATION,
-        proof=proof,
-    )
-
-
-def test_row_cleanup_is_refused_for_the_application_database_even_with_a_proof():
-    proof = _constructed_proof(APPLICATION)
-    _raises(
-        "never destroyed",
+        "never cleaned up",
         isolation.assert_row_cleanup_authorized,
         APPLICATION,
         operation="test cleanup",
         application_url=APPLICATION,
-        proof=proof,
+        proof=_constructed_proof(APPLICATION),
     )
-
-
-# ---------------------------------------------------------------------------
-# Engine binding: the engine must target the database the proof covers
-# ---------------------------------------------------------------------------
-
-
-def test_matching_engine_and_proof_still_cannot_authorize_cleanup():
-    proof = _constructed_proof()
-    engine = SimpleNamespace(url=make_url(ISOLATED))
-    _raises(
-        "no enforceable disposal boundary", isolation.assert_engine_bound_to_proof,
-        engine, ISOLATED, operation="test cleanup", application_url=APPLICATION, proof=proof,
-    )
-
-
-def test_engine_for_a_different_database_is_refused_with_constructed_proof():
-    proof = _constructed_proof()
-    engine = SimpleNamespace(url=make_url(OTHER))
-    with pytest.raises(isolation.UnsafeEvaluationTarget, match="different target"):
-        isolation.assert_engine_bound_to_proof(
-            engine, ISOLATED, operation="test cleanup", application_url=APPLICATION, proof=proof
-        )
-
-
-def test_an_engine_is_refused_without_a_proof():
-    engine = SimpleNamespace(url=make_url(ISOLATED))
-    _raises(
-        "no enforceable disposal boundary",
-        isolation.assert_engine_bound_to_proof,
-        engine,
-        ISOLATED,
-        operation="test cleanup",
-        application_url=APPLICATION,
-        proof=None,
-    )
-
-
-# ---------------------------------------------------------------------------
-# Fixture-level drop and row cleanup
-# ---------------------------------------------------------------------------
-
-
-def test_drop_gate_precedes_sql_from_source_only():
-    body = _source_body(Path(idb.__file__), "_drop_database")
-    assert body.index("assert_disposal_authorized(dsn, proof=proof)") < body.index("psql_value(")
-
-
-@pytest.mark.parametrize("proof", [None, _constructed_proof(), _constructed_proof(OTHER)])
-def test_drop_authorization_refuses_every_constructed_claim(proof):
-    _raises(
-        "no enforceable disposal boundary", idb.assert_disposal_authorized,
-        ISOLATED, proof=proof,
-    )
-
-
-def test_fixture_row_cleanup_follows_the_same_proof_rules():
-    proof = _constructed_proof()
-    with pytest.raises(isolation.UnsafeEvaluationTarget):
-        idb.assert_row_cleanup_authorized(ISOLATED, proof=proof)
-    with pytest.raises(isolation.UnsafeEvaluationTarget):
-        idb.assert_row_cleanup_authorized(ISOLATED, proof=None)
-
-
-# ---------------------------------------------------------------------------
-# run_full_validation refuses before any engine is created
-# ---------------------------------------------------------------------------
-
-
-def test_run_full_validation_guard_precedes_imports_engine_and_sessions():
-    path = Path(idb.__file__).parents[1] / "integration/rag/test_real_e2e_validation.py"
-    body = _source_body(path, "run_full_validation")
-    assert body.index("assert_row_cleanup_authorized(") < body.index("from sqlalchemy")
-    assert body.index("assert_engine_bound_to_proof(") < body.index("async with session_factory()")
-    assert body.index("async with session_factory()") < body.index("DELETE FROM")
+    assert calls == []
 
 
 def test_configuration_changes_never_enable_a_lifecycle(monkeypatch):
@@ -320,5 +188,190 @@ def test_configuration_changes_never_enable_a_lifecycle(monkeypatch):
     for dsn in (ISOLATED, OTHER):
         _raises(
             "no enforceable disposal boundary", isolation.assert_row_cleanup_authorized,
-            dsn, operation="cleanup", application_url=APPLICATION, proof=_constructed_proof(),
+            dsn, operation="cleanup", application_url=APPLICATION,
+            proof=_constructed_proof(),
         )
+
+
+# ---------------------------------------------------------------------------
+# A server verdict is the only authorization, and a proof is never one
+# ---------------------------------------------------------------------------
+
+
+def _verified(monkeypatch, **overrides):
+    """Replace the probe with a server answer for a least-privileged role."""
+    facts = {
+        "database": "postgres",
+        "role": "documind_eval",
+        "is_super": False,
+        "is_createrole": False,
+        "is_createdb": True,
+        "can_reach_application": False,
+        "owner": "documind_eval",
+    }
+    facts.update(overrides)
+
+    def _probe(dsn, application_database, target_database):
+        return dict(facts)
+
+    monkeypatch.setattr(authority_module, "_probe", _probe)
+    return facts
+
+
+def test_a_verified_least_privileged_connection_authorizes_a_drop(monkeypatch):
+    _verified(monkeypatch)
+    identity = isolation.assert_disposal_authorized(
+        ISOLATED, operation="test drop", application_url=APPLICATION
+    )
+    assert identity == isolation.database_identity(ISOLATED)
+
+
+def test_authorization_is_not_required_to_carry_a_proof(monkeypatch):
+    _verified(monkeypatch)
+    for proof in (None, _constructed_proof(), _constructed_proof(OTHER)):
+        isolation.assert_disposal_authorized(
+            ISOLATED, operation="test drop", application_url=APPLICATION, proof=proof
+        )
+
+
+def test_record_created_database_is_bookkeeping_and_authorizes_nothing():
+    proof = isolation.record_created_database(ISOLATED)
+    assert proof.identity == isolation.database_identity(ISOLATED)
+    # With no verified connection the gate still refuses, proof in hand.
+    _raises(
+        "no enforceable disposal boundary",
+        isolation.assert_disposal_authorized,
+        ISOLATED,
+        operation="test drop",
+        application_url=APPLICATION,
+        proof=proof,
+    )
+
+
+def test_a_constructed_proof_cannot_overturn_a_server_refusal(monkeypatch):
+    _verified(monkeypatch, is_super=True)
+    _raises(
+        "is a superuser",
+        isolation.assert_disposal_authorized,
+        ISOLATED,
+        operation="test drop",
+        application_url=APPLICATION,
+        proof=_constructed_proof(),
+    )
+
+
+def test_releasing_a_proof_grants_nothing_back(monkeypatch):
+    proof = _constructed_proof()
+    isolation.release_database_proof(proof, operation="test release")
+    _raises(
+        "no enforceable disposal boundary",
+        isolation.assert_row_cleanup_authorized,
+        ISOLATED,
+        operation="test cleanup",
+        application_url=APPLICATION,
+        proof=proof,
+    )
+
+
+def test_row_cleanup_authorizes_only_the_database_the_session_is_in(monkeypatch):
+    _verified(monkeypatch, database="postgres")  # session is elsewhere
+    _raises(
+        "its identity cannot be proven",
+        isolation.assert_row_cleanup_authorized,
+        ISOLATED,
+        operation="test cleanup",
+        application_url=APPLICATION,
+    )
+
+
+def test_row_cleanup_authorizes_a_verified_session_in_the_target(monkeypatch):
+    _verified(monkeypatch, database="documind_integration")
+    identity = isolation.assert_row_cleanup_authorized(
+        ISOLATED, operation="test cleanup", application_url=APPLICATION
+    )
+    assert identity == isolation.database_identity(ISOLATED)
+
+
+# ---------------------------------------------------------------------------
+# Engine binding: the engine must target the database the gate approved
+# ---------------------------------------------------------------------------
+
+
+def test_matching_engine_is_checked_against_the_same_rules(monkeypatch):
+    engine = make_url(ISOLATED).set(drivername="postgresql+asyncpg")
+    from types import SimpleNamespace
+
+    resource = SimpleNamespace(url=engine)
+    _raises(
+        "no enforceable disposal boundary", isolation.assert_engine_bound_to_proof,
+        resource, ISOLATED, operation="test cleanup", application_url=APPLICATION,
+    )
+
+
+def test_engine_for_a_different_database_is_refused_before_authorization(monkeypatch):
+    from types import SimpleNamespace
+
+    _verified(monkeypatch)
+    resource = SimpleNamespace(url=make_url(OTHER).set(drivername="postgresql+asyncpg"))
+    with pytest.raises(isolation.UnsafeEvaluationTarget, match="different target"):
+        isolation.assert_engine_bound_to_proof(
+            resource, ISOLATED, operation="test cleanup", application_url=APPLICATION
+        )
+
+
+def test_a_matching_engine_on_a_verified_target_is_authorized(monkeypatch):
+    from types import SimpleNamespace
+
+    _verified(monkeypatch, database="documind_integration")
+    resource = SimpleNamespace(url=make_url(ISOLATED).set(drivername="postgresql+asyncpg"))
+    isolation.assert_engine_bound_to_proof(
+        resource, ISOLATED, operation="test cleanup", application_url=APPLICATION
+    )
+
+
+# ---------------------------------------------------------------------------
+# Fixture-level delegation and operation ordering
+# ---------------------------------------------------------------------------
+
+
+def test_fixture_drop_gate_precedes_sql_from_source_only():
+    body = _source_body(Path(idb.__file__), "_drop_database")
+    assert body.index("assert_disposal_authorized(dsn, proof=proof)") < body.index("psql_value(")
+
+
+def test_fixture_row_cleanup_delegates_to_the_same_gate(monkeypatch):
+    _raises(
+        "no enforceable disposal boundary",
+        idb.assert_row_cleanup_authorized, ISOLATED, proof=_constructed_proof(),
+    )
+    _verified(monkeypatch, database="documind_integration")
+    idb.assert_row_cleanup_authorized(ISOLATED, proof=None)
+
+
+def test_provisioning_creation_gate_precedes_database_and_socket_io():
+    body = _source_body(Path(idb.__file__), "provisioned_integration_database")
+    assert body.index("assert_isolated_target()") < body.index("_central_assert_creation_authorized(")
+    assert body.index("_central_assert_creation_authorized(") < body.index("postgres_available()")
+    assert body.index("_central_assert_creation_authorized(") < body.index(
+        "database_exists(name, dsn=dsn)"
+    )
+
+
+def test_create_primitive_requires_authority_before_sql():
+    body = _source_body(Path(idb.__file__), "_create_database")
+    assert body.index("_central_assert_creation_authorized(") < body.index("psql_value(")
+    # The DDL must run on the verified role's own credentials.
+    assert "psql_value(dsn," in body
+
+
+def test_isolated_fixture_requires_authority_before_reachability_probe():
+    body = _source_body(Path(idb.__file__), "isolated_database")
+    assert body.index("_central_assert_creation_authorized(") < body.index("require_postgres()")
+
+
+def test_run_full_validation_guard_precedes_imports_engine_and_sessions():
+    path = Path(idb.__file__).parents[1] / "integration/rag/test_real_e2e_validation.py"
+    body = _source_body(path, "run_full_validation")
+    assert body.index("assert_row_cleanup_authorized(") < body.index("from sqlalchemy")
+    assert body.index("assert_engine_bound_to_proof(") < body.index("async with session_factory()")
+    assert body.index("async with session_factory()") < body.index("DELETE FROM")

@@ -32,6 +32,15 @@ the application's:
 The guard runs *before* the first connection, so a rejected run touches neither
 database.
 
+Destructive permission
+----------------------
+The rules above decide *which* database a run may aim at.  Whether it may then
+create, clean or drop it is not decided here: since 2026-10-23
+``evaluation.lifecycle_authority`` asks the PostgreSQL server, on the connection
+that will do the work, whether the role is confined (see
+``assert_disposal_authorized``).  A refusal names the failed check; when no
+connection can be verified, every destructive gate refuses.
+
 Relationship to ``tests/fixtures/integration_db.py``
 ---------------------------------------------------
 The test layer already has an equivalent guard for the destructive integration
@@ -68,6 +77,11 @@ import os
 from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import parse_qsl, unquote, urlsplit
+
+# ``lifecycle_authority`` is imported twice on purpose: the module carries the
+# capability constants, the function performs the probe.
+from evaluation import lifecycle_authority as lifecycle_authority_module
+from evaluation.lifecycle_authority import lifecycle_authority
 
 #: ``evaluation/isolation.py`` -> ``evaluation`` -> ``backend``.
 BACKEND_DIR = Path(__file__).resolve().parents[1]
@@ -334,25 +348,29 @@ def describe_targets(*, dsn: str, application_url: str | None = None) -> str:
 #   1. URL validity            -> assert_safe_evaluation_target (scheme, identity)
 #   2. application isolation   -> assert_safe_evaluation_target (database name)
 #   3. target identity         -> database_identity / assert_engine_matches_target
-#   4. destructive permission  -> assert_disposal_authorized (this section)
-#   5. proof of disposability  -> NOT ESTABLISHED by any check in this repository
+#   4. destructive permission  -> the connection-bound authority (this section)
+#   5. proof of disposability  -> still NOT established by anything in this
+#                                 repository; the authority bounds *reach*, not
+#                                 the emptiness of a target
 #
-# Step 1.6K: no enforceable external authorization or connection-bound lifecycle
-# exists. All creation, evidence issuance, row cleanup and deletion are blocked.
-# In-process proofs, issuer markers and registries cannot establish that boundary.
+# Since 2026-10-22 (owner decision, replacing the Step 1.6K blanket refusal) the
+# destructive permission is decided by `evaluation.lifecycle_authority`: the
+# PostgreSQL server's own privileges, read from the connection that will do the
+# work.  A URL, an environment variable, a database name or a Python proof
+# object still authorizes nothing; what authorizes a create/drop/cleanup is
+# that the connected role cannot reach the application database and cannot
+# remove a database it does not own.  When no connection can be verified, every
+# gate below still refuses.
 # ---------------------------------------------------------------------------
-
-# No issuer exists. Python objects and module-private registries are not an
-# authorization boundary. Until an external lifecycle authority is implemented,
-# creation, evidence issuance, row cleanup and deletion all refuse.
 
 
 @dataclass(frozen=True)
 class DisposalProof:
-    """Legacy evidence-shaped data, never authority to create, clean up or drop.
+    """Bookkeeping that a run created a database; never authority by itself.
 
-    Constructing, copying or altering this object cannot enable a lifecycle.
-    Kept for compatibility with callers that must now fail closed.
+    Kept so callers can carry the lifecycle through a run, and documented as
+    what it is: the authority is the server's privilege boundary, checked on
+    every gate call, not this object.
     """
 
     identity: Identity
@@ -360,18 +378,45 @@ class DisposalProof:
     lifecycle: str = field(default="")
 
 
-def _proof_is_live(proof: object) -> bool:
-    """No proof can be live until an enforceable lifecycle authority exists."""
-    # Even a matching registry entry cannot establish external authorization.
-    return False
-
-
 def record_created_database(dsn: str) -> DisposalProof:
-    """Refuse caller-asserted creation evidence; no authorized issuer exists."""
-    raise UnsafeEvaluationTarget(
-        "REFUSING proof issuance: no authorized creation lifecycle or verified "
-        "successful-creation evidence exists. Caller declarations are not evidence."
+    """Record that this run created ``dsn``'s database.
+
+    Pure bookkeeping: it opens no connection and authorizes nothing.  A drop is
+    permitted only when the server confirms that the connected role owns the
+    database, which is exactly the state a successful create leaves behind.
+    """
+    identity = database_identity(dsn)
+    return DisposalProof(identity=identity, lifecycle=f"created {identity[2]!r}")
+
+
+def _authorize_lifecycle(
+    dsn: str,
+    *,
+    operation: str,
+    application_dsn: str,
+    capability: str,
+    refusal: str,
+) -> Identity:
+    """Ask the server whether this connection may perform ``capability``.
+
+    Returned identity is the verified target.  ``refusal`` names the boundary
+    that could not be established; the authority supplies the failed check, so
+    a refusal says *why* instead of restating a policy.
+    """
+    identity = database_identity(dsn)
+    application_name = database_identity(application_dsn)[2]
+    verdict = lifecycle_authority(
+        dsn,
+        application_database=application_name,
+        operation=operation,
+        capability=capability,
     )
+    if not verdict.authorized:
+        raise UnsafeEvaluationTarget(
+            f"REFUSING {operation}: {refusal} for {describe_identity(identity)} — "
+            f"{verdict.reason}"
+        )
+    return identity
 
 
 def assert_disposal_authorized(
@@ -381,10 +426,12 @@ def assert_disposal_authorized(
     application_url: str | None = None,
     proof: DisposalProof | None = None,
 ) -> Identity:
-    """Always refuse destruction: no enforceable lifecycle authority exists.
+    """Authorize dropping the target database, or refuse.
 
-    Validate the target and application isolation independently, without I/O when
-    application_url is explicit. Ordinary proof objects never authorize work.
+    URL isolation and the application-name comparison run first (pure string
+    checks, no I/O).  The final permission is the server's: the connected role
+    must own the target and must be unable to reach the application database.
+    ``proof`` is accepted for callers that carry one; it grants nothing.
     """
     identity = database_identity(dsn)
     name = identity[2]
@@ -404,11 +451,12 @@ def assert_disposal_authorized(
     assert_safe_evaluation_target(
         dsn, operation=operation, application_url=application_dsn
     )
-    raise UnsafeEvaluationTarget(
-        f"REFUSING {operation}: no enforceable disposal boundary for "
-        f"{describe_identity(identity)}. No authorized, connection-bound lifecycle "
-        "exists. A URL, database name, environment variable, or Python proof object "
-        "is not authorization. Destructive use is blocked by default."
+    return _authorize_lifecycle(
+        dsn,
+        operation=operation,
+        application_dsn=application_dsn,
+        capability=lifecycle_authority_module.DROP,
+        refusal="no enforceable disposal boundary",
     )
 
 
@@ -419,11 +467,11 @@ def assert_creation_authorized(
     application_url: str | None = None,
     database_exists: bool | None = None,
 ) -> Identity:
-    """Refuse creation without an enforceable create authority.
+    """Authorize creating the target database, or refuse.
 
-    Creation is distinct from disposal and cannot require post-creation evidence.
-    Nevertheless URL isolation and a caller-supplied absence claim are not create
-    authorization. No accepted create authorization is implemented. No I/O occurs.
+    An existing name is still refused (it is never adopted).  Create authority
+    is the server's: the connected role must have ``CREATEDB`` and must be
+    unable to reach the application database.
     """
     identity = assert_safe_evaluation_target(
         dsn, operation=operation, application_url=application_url
@@ -434,9 +482,15 @@ def assert_creation_authorized(
             f"{describe_identity(identity)}. Creation refuses an existing name. An existing "
             "database is never adopted or dropped."
         )
-    raise UnsafeEvaluationTarget(
-        f"REFUSING {operation}: missing enforceable create authorization. "
-        "A valid isolated URL and an absent database name do not authorize creation."
+    application_dsn = (
+        application_database_url() if application_url is None else application_url
+    )
+    return _authorize_lifecycle(
+        dsn,
+        operation=operation,
+        application_dsn=application_dsn,
+        capability=lifecycle_authority_module.CREATE,
+        refusal="missing enforceable create authorization",
     )
 
 
@@ -447,9 +501,33 @@ def assert_row_cleanup_authorized(
     application_url: str | None = None,
     proof: DisposalProof | None = None,
 ) -> Identity:
-    """Refuse row cleanup under the same missing-authority rule as database drop."""
-    return assert_disposal_authorized(
-        dsn, operation=operation, application_url=application_url, proof=proof
+    """Authorize row cleanup in the target, or refuse.
+
+    Cleanup runs inside the database, so the server checks the live session:
+    it must be connected to the named target, as a role that owns it and cannot
+    reach the application database.
+    """
+    identity = database_identity(dsn)
+    name = identity[2]
+    if not name:
+        raise UnsafeEvaluationTarget(
+            f"REFUSING {operation}: the target has no database name."
+        )
+    application_dsn = application_database_url() if application_url is None else application_url
+    if name.casefold() == database_identity(application_dsn)[2].casefold():
+        raise UnsafeEvaluationTarget(
+            f"REFUSING {operation}: the target's database name is the application database's "
+            "name, which is never cleaned up."
+        )
+    assert_safe_evaluation_target(
+        dsn, operation=operation, application_url=application_dsn
+    )
+    return _authorize_lifecycle(
+        dsn,
+        operation=operation,
+        application_dsn=application_dsn,
+        capability=lifecycle_authority_module.USE,
+        refusal="no enforceable disposal boundary",
     )
 
 
@@ -461,25 +539,31 @@ def assert_cleanup_execution_authorized(
 ) -> None:
     """Block destructive callables before inspecting a session/engine or doing I/O.
 
-    There is no trusted lifecycle authority or actual-connection identity binding.
-    Thus no resource or proof is accepted, including a configured matching engine.
-    Do not inspect attributes: caller-supplied properties can themselves perform I/O.
-    A future positive path requires an approved connection-bound authority, not a
-    URL comparison or registry. This refusal is independent of environment/settings.
+    This entry point takes a caller-supplied *object*, and the target it operates
+    on cannot be established from the object without reading caller-controlled
+    attributes (which may themselves do I/O) or opening a connection.  It is
+    therefore refused unconditionally: use ``assert_engine_bound_to_proof`` with
+    an explicit DSN, which binds the target and asks the server
+    (``evaluation.lifecycle_authority``) instead.
     """
     raise UnsafeEvaluationTarget(
-        f"REFUSING {operation}: cleanup execution is blocked; no enforceable, "
-        "connection-bound lifecycle authorization exists. A caller-supplied "
-        "session, engine, URL, or proof object is not authorization."
+        f"REFUSING {operation}: cleanup execution is blocked; a caller-supplied "
+        "session or engine object cannot be bound to the connection-bound lifecycle "
+        "target without trusting it. Pass an explicit DSN to "
+        "assert_engine_bound_to_proof, which is decided by the server's own "
+        "privileges."
     )
 
 
 def release_database_proof(proof: DisposalProof, *, operation: str) -> None:
-    """Refuse lifecycle release: no authorized open lifecycle can exist."""
-    raise UnsafeEvaluationTarget(
-        f"REFUSING {operation}: the disposal proof is not live; no authorized "
-        "lifecycle exists to close."
-    )
+    """Close the bookkeeping entry for a database a run created and dropped.
+
+    No authority is released here: authority is re-established by the server on
+    every gate call, so closing a record changes nothing that could be granted
+    again.  Kept as an explicit call so a caller cannot silently skip it.
+    """
+    del proof, operation
+    return None
 
 
 def assert_engine_bound_to_proof(

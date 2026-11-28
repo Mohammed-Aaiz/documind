@@ -1,17 +1,16 @@
 # DocuMind backend runtime image.
 #
 # Build context: ./backend  (see compose.yaml and backend/.dockerignore).
-# The image contains NO secrets and NO model weights:
+# The image contains no secrets:
 #   * configuration is supplied at runtime via environment variables (compose);
-#   * the locally-provisioned models (documind-qa, whisper, media-verification)
+#   * the locally-provisioned models (whisper, media-verification)
 #     are mounted read-only at /app/models by compose — they are gitignored
 #     operator assets and must never be baked into a layer.
-# The only model pre-fetched at build time is the small sentence-transformers
-# embedding model, stored OUTSIDE /app/models so the read-only mount does not
-# hide it. This keeps runtime offline-capable for embeddings.
+# Pinned MiniLM embedding and reranker models are provisioned at build time.
+# Optional CLIP assets are included only if present in the build context.
 #
 # Build arg PRELOAD_EMBEDDING_MODEL=0 skips that download for a network-free
-# build (embeddings then fall back to the documented runtime resolution).
+# build (the exact pinned embedding model must then be provisioned separately).
 
 FROM python:3.11-slim AS runtime
 
@@ -33,31 +32,35 @@ WORKDIR /app
 # click<8.2, which conflicts with huggingface_hub's click>=8.4.2, so a normal
 # resolve fails. Its Python runtime API does not use click. This mirrors the
 # documented provisioning step in requirements.txt.
+# This image uses CPU inference. Install the same pinned torch/torchvision
+# versions from PyTorch's CPU index first, preventing PyPI's Linux CUDA wheels
+# from adding several gigabytes to a deployment that does not configure a GPU.
 COPY requirements.txt ./
 RUN python -m pip install --upgrade pip \
+    && python -m pip install --index-url https://download.pytorch.org/whl/cpu 'torch==2.13.0+cpu' 'torchvision==0.28.0+cpu' \
     && grep -v '^gTTS' requirements.txt > /tmp/requirements-docker.txt \
     && python -m pip install -r /tmp/requirements-docker.txt \
     && python -m pip install --no-deps gTTS==2.5.4 \
     && rm -f /tmp/requirements-docker.txt
 
-# ---- Embedding model (self-contained, runnable offline) ---------------------
-ARG PRELOAD_EMBEDDING_MODEL=1
-RUN mkdir -p /opt/documind-models \
-    && if [ "$PRELOAD_EMBEDDING_MODEL" = "1" ]; then \
-        python -c "from sentence_transformers import SentenceTransformer as S; S('all-MiniLM-L6-v2').save('/opt/documind-models/all-MiniLM-L6-v2')"; \
-    else \
-        echo "PRELOAD_EMBEDDING_MODEL=0: skipping embedding-model preload"; \
-    fi
-
 # ---- Application code -------------------------------------------------------
-COPY . .
+COPY --chown=10001:10001 . .
+
+# ---- Pinned embedding model (verified against the production vector space) ---
+ARG PRELOAD_EMBEDDING_MODEL=1
+RUN if [ "$PRELOAD_EMBEDDING_MODEL" = "1" ]; then \
+        python -m embeddings.provision_model \
+        && python -m embeddings.provision_reranker; \
+    else \
+        echo "PRELOAD_EMBEDDING_MODEL=0: skipping embedding and reranker preload"; \
+    fi
 
 # ---- Non-root runtime user --------------------------------------------------
 # /app/uploads is created here so the named volume inherits its ownership on
 # first use; otherwise the non-root user could not write to the upload volume.
 RUN mkdir -p /app/uploads \
     && useradd --create-home --uid 10001 appuser \
-    && chown -R appuser:appuser /app /opt/documind-models \
+    && chown appuser:appuser /app/uploads \
     && chmod 0755 /app/docker-entrypoint.sh
 
 USER appuser

@@ -14,6 +14,7 @@ storage and backend behavior.
 
 ## Owns
 
+-   `backend/Dockerfile`, `backend/.dockerignore`, and `backend/docker-entrypoint.sh` for the owner-approved Groq Docker deployment task (2026-11-05)
 -   `backend/main.py`
 -   `backend/config.py`
 -   `backend/storage/file_store.py`

@@ -100,6 +100,22 @@ async def test_graph_prediction_with_no_entity_match_gets_dense_rescue(db_sessio
 
 
 @pytest.mark.asyncio
+async def test_scoped_table_lookup_failure_keeps_text_evidence(db_session, monkeypatch):
+    from unittest.mock import AsyncMock
+    from generation import topic_context
+
+    doc_id = str(uuid4())
+    source = SourceChunk("dense-1", "Wind turns a rotor.", .8, doc_id, "wind.pdf", 1)
+    monkeypatch.setattr(rag, "retrieve_hybrid_chunks", AsyncMock(return_value=[source]))
+    monkeypatch.setattr(rag, "table_evidence_enabled", lambda: True)
+    monkeypatch.setattr(rag, "retrieve_table_row_evidence", AsyncMock(side_effect=RuntimeError("lookup failed")))
+    monkeypatch.setattr(topic_context, "expand_topic_context", AsyncMock(return_value=([source], {})))
+    monkeypatch.setattr(spatial_retrieval, "enrich_spatial_sources", AsyncMock(return_value=([source], "not_recorded")))
+    evidence = await service.retrieve_evidence(db_session, str(uuid4()), "Explain wind", document_ids=[doc_id])
+    assert [item.content for item in evidence] == ["Wind turns a rotor."]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("question,is_spatial", [("Which figure is below the table?", True), ("Explain Alpha", False)])
 async def test_visual_patch_retrieval_only_runs_for_spatial_queries_and_fuses_rank_streams(
     db_session, monkeypatch, question, is_spatial,

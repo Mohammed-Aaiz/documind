@@ -1,6 +1,6 @@
-import React, { useEffect, useState } from 'react';
-import { Page, ReliabilityQueryData, ReliabilitySourceRef } from '../types';
-import { apiGetLastQueryReliability, ApiReliabilityQueryData } from '../lib/api';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import type { Page, ReliabilityQueryData, ReliabilitySourceRef } from '../types';
+import { apiGetLastQueryReliability } from '../lib/api';
 
 interface ReliabilityPageProps {
   onNavigate: (page: Page) => void;
@@ -14,91 +14,43 @@ const GLASS = {
   borderLeft: '1px solid rgba(255,255,255,0.1)',
 };
 
-function apiToReliability(data: ApiReliabilityQueryData): ReliabilityQueryData {
-  return {
-    question: data.question,
-    answer: data.answer,
-    qaConfidence: data.qaConfidence,
-    retrievalScore: data.retrievalScore,
-    avgRetrievalScore: data.avgRetrievalScore,
-    sourceCount: data.sourceCount,
-    uniqueDocuments: data.uniqueDocuments,
-    factualGrounded: data.factualGrounded,
-    insufficientContext: data.insufficientContext,
-    sources: data.sources.map((s) => ({
-      id: s.id,
-      documentId: s.documentId,
-      documentName: s.documentName,
-      content: s.content,
-      relevanceScore: s.relevanceScore,
-      page: s.page,
-      status: s.status,
-      retrievalPath: s.retrievalPath ?? null,
-      fusionScore: s.fusionScore ?? null,
-      structuralHops: s.structuralHops ?? null,
-      // `chunk`, `structure_element` or `table_row`. Null when not reported.
-      evidenceKind: s.evidenceKind ?? null,
-      // Structure metadata: real when the source recorded it, null otherwise
-      // (legacy chunks have none). Rendered as not-recorded, never invented.
-      section: s.section ?? null,
-      elementType: s.elementType ?? null,
-      // Table-row provenance: exact persisted values, null for every other kind.
-      tableElementId: s.tableElementId ?? null,
-      rowIndex: s.rowIndex ?? null,
-      headerRepeated: s.headerRepeated ?? null,
-    })),
-    // Preserve absence. Older servers did not emit these fields, and a missing
-    // field must read "not reported", not zero or false.
-    semanticSourceCount: data.semanticSourceCount,
-    structuralSourceCount: data.structuralSourceCount,
-    structuralElementSourceCount: data.structuralElementSourceCount,
-    tableRowSourceCount: data.tableRowSourceCount,
-    hybridSourceCount: data.hybridSourceCount,
-    structuralHopMax: data.structuralHopMax,
-    pathAgreement: data.pathAgreement,
-    // Absent/null means the extractive baseline answered — not that the answer
-    // was verified.
-    generation: data.generation ?? null,
-  };
-}
-
-/**
- * The five kinds of evidence the production pipeline can report.
- *
- * The backend reports retrieval path and evidence granularity as two
- * independent fields (`retrievalPath` = semantic | structural | hybrid,
- * `evidenceKind` = chunk | structure_element | table_row); together they form
- * exactly this distinction, which is what the UI makes visible.
- */
 type EvidenceLabel =
   | 'SEMANTIC'
+  | 'KEYWORD'
   | 'STRUCTURAL CHUNK'
   | 'STRUCTURAL ELEMENT'
   | 'TABLE ROW'
+  | 'SECTION'
   | 'HYBRID'
+  | 'KNOWLEDGE GRAPH'
+  | 'VISUAL REGION'
   | 'NOT REPORTED';
 
 const evidenceLabel = (ref: ReliabilitySourceRef): EvidenceLabel => {
-  // A table row is structural by path, so it must be recognised by its
-  // evidence kind before the path is consulted (otherwise it would be
-  // mislabelled a structural chunk).
   if (ref.evidenceKind === 'table_row') return 'TABLE ROW';
-  if (!ref.retrievalPath) return 'NOT REPORTED';
-  if (ref.retrievalPath === 'semantic') return 'SEMANTIC';
-  if (ref.retrievalPath === 'hybrid') return 'HYBRID';
-  // Structural path: granularity comes from `evidenceKind`, never inferred from
-  // the score (a structural source scores 0.0 by design, so score cannot say).
-  return ref.evidenceKind === 'structure_element'
-    ? 'STRUCTURAL ELEMENT'
-    : 'STRUCTURAL CHUNK';
+  if (ref.evidenceKind === 'visual_patch') return 'VISUAL REGION';
+  switch (ref.retrievalPath) {
+    case 'semantic': return 'SEMANTIC';
+    case 'lexical': return 'KEYWORD';
+    case 'hybrid': return 'HYBRID';
+    case 'section': return 'SECTION';
+    case 'knowledge_graph': return 'KNOWLEDGE GRAPH';
+    case 'visual_spatial': return 'VISUAL REGION';
+    case 'structural': return ref.evidenceKind === 'structure_element' ? 'STRUCTURAL ELEMENT' : 'STRUCTURAL CHUNK';
+    default: return 'NOT REPORTED';
+  }
 };
 
 const EVIDENCE_COLOR: Record<EvidenceLabel, string> = {
   SEMANTIC: '#958ea0',
+  KEYWORD: '#958ea0',
   'STRUCTURAL CHUNK': '#4cd7f6',
   'STRUCTURAL ELEMENT': '#a078ff',
   'TABLE ROW': '#ffd166',
+  SECTION: '#4cd7f6',
   HYBRID: '#7c9cff',
+  'KNOWLEDGE GRAPH': '#a078ff',
+  'VISUAL REGION': '#4cd7f6',
   'NOT REPORTED': '#494454',
 };
 
@@ -115,31 +67,64 @@ export const ReliabilityPage: React.FC<ReliabilityPageProps> = () => {
   const [data, setData] = useState<ReliabilityQueryData | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const request = useRef<AbortController | null>(null);
 
-  const fetchData = async () => {
+  const fetchData = useCallback(async () => {
+    if (request.current) return;
+    const abort = new AbortController();
+    request.current = abort;
     try {
       setLoading(true);
       setError(null);
-      const raw = await apiGetLastQueryReliability();
-      setData(apiToReliability(raw));
+      const raw = await apiGetLastQueryReliability(abort.signal);
+      if (!abort.signal.aborted) setData(raw.question ? raw : null);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to load reliability data');
+      if (!abort.signal.aborted) setError(err instanceof Error ? err.message : 'Failed to load reliability data');
     } finally {
-      setLoading(false);
+      if (request.current === abort) {
+        request.current = null;
+        setLoading(false);
+      }
     }
-  };
-
-  useEffect(() => {
-    fetchData();
   }, []);
 
-  const confidencePercent = data ? Math.round(data.qaConfidence * 100) : 0;
+  useEffect(() => {
+    void fetchData();
+    return () => {
+      request.current?.abort();
+      request.current = null;
+    };
+  }, [fetchData]);
+
+  const generation = data?.generation;
+  const verification = generation?.verification;
+  const sourceMatch = verification?.method === 'stored-source-spans';
+  // Source assembly records no model confidence. Older rows may store a numeric
+  // default even though no extractive QA model scored the answer.
+  const confidencePercent = !generation && typeof data?.qaConfidence === 'number'
+    ? Math.round(data.qaConfidence * 100) : null;
+  const verificationLabel = verification?.verified === undefined
+    ? 'Not reported' : verification.verified
+      ? sourceMatch ? 'Source matched' : 'Check passed'
+      : sourceMatch ? 'Source match unavailable' : 'Check did not pass';
+  const answerInfo = [
+    generation?.model,
+    generation?.marks ? `${generation.marks}-mark` : null,
+    typeof generation?.latencyMs === 'number' ? `${generation.latencyMs} ms` : null,
+  ].filter(Boolean).join(' · ');
+  const verificationMetrics = [
+    typeof verification?.supportedClaims === 'number' && typeof verification.claimCount === 'number'
+      ? `${verification.supportedClaims} of ${verification.claimCount} claims supported` : null,
+    typeof verification?.citationAccuracy === 'number'
+      ? `${Math.round(verification.citationAccuracy * 100)}% citation accuracy` : null,
+  ].filter(Boolean).join(' · ');
+  const unsupportedClaims = Array.isArray(verification?.unsupportedClaims) ? verification.unsupportedClaims.slice(0, 2) : [];
   const groundingLabel = data
     ? data.insufficientContext
       ? 'Insufficient'
       : data.factualGrounded
         ? 'Grounded'
-        : 'Ungrounded'
+        : generation ? 'Not assessed' : 'Ungrounded'
     : 'No Data';
   const groundingColor = data
     ? data.insufficientContext
@@ -172,10 +157,10 @@ export const ReliabilityPage: React.FC<ReliabilityPageProps> = () => {
     : undefined;
 
   return (
-    <div className="pt-28 px-8 pb-8 min-h-screen relative z-10 flex flex-col gap-8">
+    <div className="pt-28 px-4 sm:px-8 pb-8 min-h-screen relative z-10 flex flex-col gap-8">
 
       {/* Header */}
-      <header className="flex justify-between items-end">
+      <header className="flex flex-col items-start gap-4 sm:flex-row sm:justify-between sm:items-end">
         <div>
           <h2 className="font-bold text-on-surface mb-2" style={{ fontFamily: 'Geist', fontSize: '56px', lineHeight: 1.1, letterSpacing: '-0.04em' }}>
             Reliability Center
@@ -187,6 +172,7 @@ export const ReliabilityPage: React.FC<ReliabilityPageProps> = () => {
         <div className="flex items-center gap-3">
           <button
             onClick={fetchData}
+            disabled={loading}
             className="px-4 py-2 rounded-lg flex items-center gap-2 text-cyber-cyan hover:bg-surface-bright/10 transition-colors"
             style={{ ...GLASS, border: '1px solid rgba(255,255,255,0.1)' }}
           >
@@ -230,7 +216,7 @@ export const ReliabilityPage: React.FC<ReliabilityPageProps> = () => {
             <div className="flex-1 w-full relative flex items-center justify-center pt-24 pb-6 px-6">
               <div className="w-full h-full relative">
                 {/* Nodes in horizontal flow */}
-                <div className="absolute inset-0 flex items-center justify-between px-8">
+                <div className="flex flex-wrap items-start justify-center gap-5 sm:absolute sm:inset-0 sm:flex-nowrap sm:items-center sm:justify-between sm:gap-0 sm:px-8">
 
                   {/* QUESTION node */}
                   <div className="flex flex-col items-center gap-2 z-10">
@@ -247,12 +233,12 @@ export const ReliabilityPage: React.FC<ReliabilityPageProps> = () => {
                   </div>
 
                   {/* Connector 1 */}
-                  <div className="h-px flex-1 relative mx-2" style={{ background: 'linear-gradient(90deg, rgba(73,68,84,0.6), rgba(139,92,246,0.5))' }}>
+                  <div className="hidden sm:block h-px flex-1 relative mx-2" style={{ background: 'linear-gradient(90deg, rgba(73,68,84,0.6), rgba(139,92,246,0.5))' }}>
                     <div className="absolute -top-1.5 left-1/4 w-3 h-3 rounded-full bg-electric-violet" style={{ boxShadow: '0 0 10px #8B5CF6' }} />
                   </div>
 
                   {/* RETRIEVAL node */}
-                  <div className="flex flex-col items-center gap-2 z-10" style={{ marginTop: '80px' }}>
+                  <div className="flex flex-col items-center gap-2 z-10 sm:mt-20">
                     <div className="w-20 h-20 rounded-full flex items-center justify-center"
                       style={{ background: 'rgba(40,42,46,0.80)', backdropFilter: 'blur(4px)', border: '1px solid rgba(139,92,246,0.5)', boxShadow: '0 0 30px rgba(139,92,246,0.2)' }}>
                       <span className="material-symbols-outlined text-electric-violet text-[32px]">database_search</span>
@@ -262,20 +248,20 @@ export const ReliabilityPage: React.FC<ReliabilityPageProps> = () => {
                   </div>
 
                   {/* Connector 2 */}
-                  <div className="h-px flex-1 relative mx-2" style={{ background: 'linear-gradient(90deg, rgba(139,92,246,0.5), rgba(6,182,212,0.5))' }} />
+                  <div className="hidden sm:block h-px flex-1 relative mx-2" style={{ background: 'linear-gradient(90deg, rgba(139,92,246,0.5), rgba(6,182,212,0.5))' }} />
 
                   {/* EVIDENCE node */}
-                  <div className="flex flex-col items-center gap-2 z-10" style={{ marginBottom: '40px' }}>
+                  <div className="flex flex-col items-center gap-2 z-10 sm:mb-10">
                     <div className="w-16 h-16 rounded-full flex items-center justify-center"
                       style={{ background: 'rgba(40,42,46,0.80)', backdropFilter: 'blur(4px)', border: `1px solid ${data.factualGrounded ? 'rgba(6,182,212,0.5)' : 'rgba(255,180,171,0.3)'}`, boxShadow: `0 0 20px ${data.factualGrounded ? 'rgba(6,182,212,0.2)' : 'rgba(255,180,171,0.1)'}` }}>
                       <span className={`material-symbols-outlined ${data.factualGrounded ? 'text-cyber-cyan' : 'text-red-400'}`}>policy</span>
                     </div>
                     <span className={`font-label-caps text-label-caps ${data.factualGrounded ? 'text-cyber-cyan' : 'text-red-400'}`}>EVIDENCE</span>
-                    <span className="font-body-xs text-on-surface-variant">{data.factualGrounded ? 'Grounded' : 'Not Grounded'}</span>
+                    <span className="font-body-xs text-on-surface-variant">{groundingLabel}</span>
                   </div>
 
                   {/* Connector 3 */}
-                  <div className="h-px flex-1 relative mx-2" style={{ background: 'linear-gradient(90deg, rgba(6,182,212,0.5), rgba(160,120,255,0.5))' }}>
+                  <div className="hidden sm:block h-px flex-1 relative mx-2" style={{ background: 'linear-gradient(90deg, rgba(6,182,212,0.5), rgba(160,120,255,0.5))' }}>
                     <div className="absolute -top-1.5 right-1/4 w-3 h-3 rounded-full bg-cyber-cyan" style={{ boxShadow: '0 0 10px #06B6D4' }} />
                   </div>
 
@@ -297,12 +283,12 @@ export const ReliabilityPage: React.FC<ReliabilityPageProps> = () => {
                 </div>
 
                 {/* Floating data labels */}
-                <div className="absolute top-1/4 left-1/3 w-28 p-3 rounded text-center"
+                <div className="mt-3 sm:mt-0 sm:absolute top-1/4 left-1/3 w-28 p-3 rounded text-center"
                   style={{ ...GLASS, border: '1px solid rgba(255,255,255,0.1)' }}>
                   <span className="font-label-code text-label-code text-electric-violet block mb-1">Retrieval</span>
                   <span className="font-body-sm text-on-surface">{data.retrievalScore.toFixed(3)}</span>
                 </div>
-                <div className="absolute bottom-1/3 right-1/4 w-28 p-3 rounded text-center"
+                <div className="mt-3 sm:mt-0 sm:absolute bottom-1/3 right-1/4 w-28 p-3 rounded text-center"
                   style={{ ...GLASS, border: '1px solid rgba(255,255,255,0.1)' }}>
                   <span className="font-label-code text-label-code text-cyber-cyan block mb-1">Avg Score</span>
                   <span className="font-body-sm text-on-surface">{data.avgRetrievalScore.toFixed(3)}</span>
@@ -323,13 +309,14 @@ export const ReliabilityPage: React.FC<ReliabilityPageProps> = () => {
                   <h3 className="font-label-caps text-label-caps text-outline">Answer Confidence</h3>
                   <span className="material-symbols-outlined text-electric-violet text-[20px]">psychology_alt</span>
                 </div>
-                <p className="font-body-sm text-on-surface-variant">QA model confidence from the actual DocuMind model output.</p>
+                <p className="font-body-sm text-on-surface-variant">Confidence score, when the answering method reports one.</p>
               </div>
               <div className="flex items-end gap-3 mt-4 relative z-10">
-                <span className="text-on-surface font-bold leading-none" style={{ fontFamily: 'Geist', fontSize: '64px', letterSpacing: '-0.05em' }}>
-                  {confidencePercent}
-                </span>
-                <span className="font-semibold text-electric-violet leading-none pb-2" style={{ fontFamily: 'Geist', fontSize: '28px' }}>%</span>
+                {confidencePercent === null ? <span className="text-on-surface font-semibold">Not reported</span> : (
+                  <span className="text-on-surface font-bold leading-none" style={{ fontFamily: 'Geist', fontSize: '52px', letterSpacing: '-0.05em' }}>
+                    {confidencePercent}%
+                  </span>
+                )}
               </div>
             </div>
 
@@ -342,53 +329,45 @@ export const ReliabilityPage: React.FC<ReliabilityPageProps> = () => {
                   <h3 className="font-label-caps text-label-caps text-outline">Factual Grounding</h3>
                   <span className="material-symbols-outlined text-cyber-cyan text-[20px]">verified</span>
                 </div>
-                <p className="font-body-sm text-on-surface-variant">Whether the answer span is found within the retrieved context.</p>
+                <p className="font-body-sm text-on-surface-variant">Factual assessment reported for the answer.</p>
               </div>
               <div className="flex items-center gap-4 mt-4 relative z-10">
                 <div className="px-4 py-2 rounded inline-flex" style={{ border: `1px solid ${groundingColor}40`, background: `${groundingColor}15` }}>
                   <span className="font-semibold" style={{ color: groundingColor, fontFamily: 'Geist', fontSize: '24px' }}>{groundingLabel}</span>
                 </div>
-                <div className="flex-1 h-2 rounded-full overflow-hidden" style={{ background: 'rgba(29,32,35,1)' }}>
+                {(!generation || data.factualGrounded) && <div className="flex-1 h-2 rounded-full overflow-hidden" style={{ background: 'rgba(29,32,35,1)' }}>
                   <div className="h-full rounded-full transition-all" style={{ width: `${groundingBarWidth}%`, background: groundingColor }} />
-                </div>
+                </div>}
               </div>
             </div>
 
-            {/* Generative verification — only rendered when the backend reports
-                it. Null means the extractive baseline answered; the UI must not
-                present that as verified. */}
-            {data.generation && (
-              <div className="rounded-xl p-6 flex flex-col justify-between relative overflow-hidden" style={{ ...GLASS, height: '192px' }}>
+            {generation && (
+              <div className="rounded-xl p-6 flex flex-col gap-3 relative" style={GLASS}>
                 <div className="relative z-10">
                   <div className="flex justify-between items-start mb-2">
                     <h3 className="font-label-caps text-label-caps text-outline">Answer Verification</h3>
                     <span className="material-symbols-outlined text-cyber-cyan text-[20px]">fact_check</span>
                   </div>
-                  <p className="font-body-sm text-on-surface-variant">
-                    {data.generation.model} · {data.generation.marks}-mark · {data.generation.latencyMs} ms
-                  </p>
+                  {answerInfo && <p className="font-body-sm text-on-surface-variant">{answerInfo}</p>}
                 </div>
                 <div className="relative z-10">
-                  <div className="flex items-center gap-3">
+                  <div className="flex flex-wrap items-center gap-3">
                     <span
                       className="px-3 py-1 rounded"
                       style={{
                         fontFamily: 'JetBrains Mono',
                         fontSize: '11px',
-                        color: data.generation.verification.verified ? '#4ade80' : '#fbbf24',
+                        color: verification?.verified ? '#4ade80' : '#fbbf24',
                         border: '1px solid currentColor',
                       }}
                     >
-                      {data.generation.verification.verified ? 'VERIFIED' : 'UNVERIFIED'}
+                      {verificationLabel}
                     </span>
-                    <span className="font-body-xs text-on-surface-variant">
-                      {data.generation.verification.supportedClaims} of{' '}
-                      {data.generation.verification.claimCount} claims supported ·{' '}
-                      {(data.generation.verification.citationAccuracy * 100).toFixed(0)}% citation accuracy
-                    </span>
+                    {verificationMetrics && <span className="font-body-xs text-on-surface-variant">{verificationMetrics}</span>}
                   </div>
-                  {data.generation.verification.unsupportedClaims.slice(0, 2).map((claim) => (
-                    <p key={claim} className="mt-1 text-red-300" style={{ fontFamily: 'Inter', fontSize: '10px' }}>
+                  {verification?.note && <p className="mt-2 font-body-xs text-on-surface-variant">{verification.note}</p>}
+                  {unsupportedClaims.map((claim, index) => (
+                    <p key={index} className="mt-1 text-red-300" style={{ fontFamily: 'Inter', fontSize: '10px' }}>
                       “{claim}”
                     </p>
                   ))}
@@ -405,9 +384,7 @@ export const ReliabilityPage: React.FC<ReliabilityPageProps> = () => {
                   Evidence Breakdown
                 </h3>
                 <p className="font-body-sm text-on-surface-variant mt-1">
-                  How the {data.sources.length} source{data.sources.length !== 1 ? 's' : ''} supplied to the QA model were
-                  found. Every count is computed by the backend from the persisted provenance of this query — none of it is
-                  estimated in the UI.
+                  Retrieval paths recorded for the sources used in this answer.
                 </p>
               </div>
 
@@ -500,7 +477,7 @@ export const ReliabilityPage: React.FC<ReliabilityPageProps> = () => {
                     where all six backend-computed signals are shown together. */}
               </div>
             </div>
-            <div className="overflow-x-auto">
+            <div className="overflow-x-auto" tabIndex={data.sources.length ? 0 : undefined} role="region" aria-label="Source references">
               {data.sources.length === 0 ? (
                 <div className="p-8 text-center">
                   <span className="material-symbols-outlined text-outline text-[48px] mb-3 block">search_off</span>
@@ -565,6 +542,14 @@ export const ReliabilityPage: React.FC<ReliabilityPageProps> = () => {
                               TABLE ROW · ROW {ref.rowIndex ?? '—'} · TABLE {ref.tableElementId ?? '—'}
                             </span>
                           )}
+                          {ref.knowledgeGraphPath && <p className="mt-1 text-sm break-words">{ref.knowledgeGraphPath}</p>}
+                          {ref.knowledgeGraphPredicate && <p className="mt-1 text-sm">Relation {ref.knowledgeGraphPredicate}</p>}
+                          {ref.knowledgeGraphQuote && <blockquote className="mt-1 text-sm break-words">“{ref.knowledgeGraphQuote}”</blockquote>}
+                          {!!ref.spatialRegions?.length && (
+                            <p className="mt-1 text-sm">
+                              {ref.spatialRegions.length} page {ref.spatialRegions.length === 1 ? 'region' : 'regions'} recorded
+                            </p>
+                          )}
                           {ref.evidenceKind === 'table_row' && (
                             <span className="font-label-code text-label-code text-outline block mt-1">
                               SECTION {ref.section ?? '—'} · HEADER REPEATED{' '}
@@ -597,6 +582,7 @@ export const ReliabilityPage: React.FC<ReliabilityPageProps> = () => {
                             {ref.structuralHops !== null && ref.structuralHops !== undefined
                               ? ` · HOP ${ref.structuralHops}`
                               : ''}
+                            {ref.knowledgeGraphHops != null ? ` · HOPS ${ref.knowledgeGraphHops}` : ''}
                           </span>
                         </td>
                         <td className="p-4 text-right">

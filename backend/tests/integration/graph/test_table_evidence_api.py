@@ -3,9 +3,9 @@
 The evidence-band tests (``test_table_evidence_bands.py``) prove the selection and
 the context order through the adapters.  These tests prove the same facts through
 the interface the product actually exposes: a real ``POST /api/chat/ask`` over the
-real Brain chain, with only the embedding model and the QA model stubbed (the
+source assembly chain, with vector discovery stubbed (the
 project's existing convention — pgvector's ``<=>`` does not exist on SQLite and the
-QA weights are not needed to inspect provenance).
+provider calls are not needed to inspect provenance).
 
 Asserted here:
 
@@ -13,7 +13,7 @@ Asserted here:
   ``tableElementId`` / ``rowIndex`` / ``headerRepeated`` / ``page`` / ``section``;
 * that source carries no similarity and no fusion score (it never entered RRF);
 * the row sits after every chunk-level source and before the element tail;
-* the text handed to the QA model contains the row's fact;
+* the retrieved evidence entering source assembly contains the row's fact;
 * with ``DOCUMIND_TABLE_EVIDENCE`` unset (the default) none of that happens.
 """
 
@@ -23,7 +23,6 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 
-from brain.types import QaResult
 from chat.rag import EVIDENCE_KIND_TABLE_ROW, TABLE_EVIDENCE_ENV, SourceChunk
 from documents.parser import parse_pdf
 from documents.structure import replace_document_structure
@@ -97,35 +96,26 @@ async def _token(client, email: str) -> dict:
     return {"Authorization": f"Bearer {login.json()['access_token']}"}
 
 
-async def _ask(client, headers, *, question: str = QUESTION, qa_mock):
-    # The semantic path is declared, not executed: pgvector's ``<=>`` operator does
-    # not exist on the SQLite test database (the established convention in this
-    # suite).  Everything else — structural retrieval, the element tail, the gated
-    # table band, the context builder and the route — is the real production code.
-    with patch(
-        "brain.adapters.retrieve_chunks", new=AsyncMock(return_value=[qa_mock.hit])
-    ), patch("brain.adapters.qa_adapter", new=qa_mock.adapter):
-        return await client.post(
-            ASK_URL, json={"question": question, "topK": 5}, headers=headers
-        )
+async def _ask(client, headers, *, question: str = QUESTION, evidence_spy):
+    from generation.service import retrieve_evidence
+
+    async def retrieve(db, user_id, question, top_k=5, answer_format=None, **kwargs):
+        evidence = await retrieve_evidence(db, user_id, question, top_k, answer_format,
+                                          query_routing=False)
+        evidence_spy.calls.append({"context": "\n".join(source.content for source in evidence)})
+        return evidence
+
+    with patch("chat.rag.retrieve_chunks", new=AsyncMock(return_value=[evidence_spy.hit])), \
+         patch("generation.service.retrieve_evidence", new=retrieve):
+        return await client.post(ASK_URL, json={"question": question, "topK": 5}, headers=headers)
 
 
-class _QaSpy:
-    """Stub QA model that records the exact text it was asked about."""
+class _EvidenceSpy:
+    """Records retrieved evidence entering source assembly; no QA model is used."""
 
-    def __init__(self, hit: SourceChunk, answer: str = "250 h"):
+    def __init__(self, hit: SourceChunk):
         self.hit = hit
-        self.answer = answer
         self.calls: list[dict] = []
-
-    async def adapter(self, **kwargs):
-        self.calls.append(kwargs)
-        return QaResult(
-            answer=self.answer,
-            score=0.9,
-            start=0,
-            end=len(self.answer),
-        )
 
 
 class TestTableEvidenceInAskResponse:
@@ -137,9 +127,9 @@ class TestTableEvidenceInAskResponse:
         user = await create_test_user(email=email, password=PASSWORD)
         doc, chunks = await _seed(db_session, user)
         headers = await _token(client, email)
-        spy = _QaSpy(_declared_hit(doc, chunks[0]))
+        spy = _EvidenceSpy(_declared_hit(doc, chunks[0]))
 
-        resp = await _ask(client, headers, qa_mock=spy)
+        resp = await _ask(client, headers, evidence_spy=spy)
 
         assert resp.status_code == 200, resp.text
         body = resp.json()
@@ -189,9 +179,9 @@ class TestTableEvidenceInAskResponse:
             + reliability["hybridSourceCount"]
         ) == reliability["sourceCount"]
 
-        # The QA model's input actually carried the row: that is what makes the
+        # The source assembler's input actually carried the row: that is what makes the
         # band meaningful rather than decorative.
-        assert spy.calls, "the QA model was never reached"
+        assert spy.calls, "source assembly was never reached"
         assert "250 h" in spy.calls[0]["context"]
 
         # Reliability Center agrees with the response, source for source.
@@ -239,8 +229,8 @@ class TestTableEvidenceInAskResponse:
         doc, chunks = await _seed(db_session, user, name="table-api-off.pdf")
         headers = await _token(client, email)
 
-        spy_off = _QaSpy(_declared_hit(doc, chunks[0]))
-        off = await _ask(client, headers, qa_mock=spy_off)
+        spy_off = _EvidenceSpy(_declared_hit(doc, chunks[0]))
+        off = await _ask(client, headers, evidence_spy=spy_off)
 
         assert off.status_code == 200, off.text
         off_sources = off.json()["sources"]
@@ -250,8 +240,8 @@ class TestTableEvidenceInAskResponse:
         ]
 
         monkeypatch.setenv(TABLE_EVIDENCE_ENV, "1")
-        spy_on = _QaSpy(_declared_hit(doc, chunks[0]))
-        on = await _ask(client, headers, qa_mock=spy_on)
+        spy_on = _EvidenceSpy(_declared_hit(doc, chunks[0]))
+        on = await _ask(client, headers, evidence_spy=spy_on)
 
         assert on.status_code == 200, on.text
         on_sources = on.json()["sources"]
@@ -263,8 +253,8 @@ class TestTableEvidenceInAskResponse:
         assert [
             s for s in on_sources if s.get("evidenceKind") != EVIDENCE_KIND_TABLE_ROW
         ] == off_sources, "the table band was not purely additive"
-        assert spy_off.calls and spy_on.calls, "the QA model was never reached"
-        # The row's fact reaches the model's input only when the feature is on.
+        assert spy_off.calls and spy_on.calls, "source assembly was never reached"
+        # The row's fact reaches the assembler's input only when the feature is on.
         assert rows[0]["content"] in spy_on.calls[0]["context"]
         assert spy_on.calls[0]["context"] != spy_off.calls[0]["context"]
 
@@ -276,9 +266,9 @@ class TestTableEvidenceInAskResponse:
         user = await create_test_user(email=email, password=PASSWORD)
         doc, chunks = await _seed(db_session, user, name="table-api-explicit-off.pdf")
         headers = await _token(client, email)
-        spy = _QaSpy(_declared_hit(doc, chunks[0]))
+        spy = _EvidenceSpy(_declared_hit(doc, chunks[0]))
 
-        resp = await _ask(client, headers, qa_mock=spy)
+        resp = await _ask(client, headers, evidence_spy=spy)
 
         assert resp.status_code == 200, resp.text
         assert not [

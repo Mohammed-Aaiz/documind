@@ -13,8 +13,11 @@ No fake security. Every check inspects actual file bytes.
 import hashlib
 import re
 import zipfile
+from io import BytesIO
 from pathlib import Path
 from typing import NamedTuple
+
+from documents.figures import RASTER_IMAGE_TYPES, validate_raster_image
 
 
 # ---------------------------------------------------------------------------
@@ -31,7 +34,7 @@ _DOCX_CONTENT_TYPES = b"[Content_Types].xml"
 class ValidationResult(NamedTuple):
     """Result of file validation."""
     valid: bool
-    file_type: str  # "pdf", "docx", "txt", or ""
+    file_type: str
     error: str  # error message if invalid, empty if valid
 
 
@@ -54,7 +57,7 @@ def validate_file_bytes(
 
     ext = declared_ext.lower().lstrip(".")
 
-    if ext not in ("pdf", "docx", "txt"):
+    if ext not in ("pdf", "docx", "txt", *RASTER_IMAGE_TYPES):
         return ValidationResult(
             valid=False, file_type="",
             error=f"Unsupported file type '.{ext}'"
@@ -79,10 +82,21 @@ def validate_file_bytes(
         result = _validate_txt_bytes(file_bytes)
         return result
 
-    return ValidationResult(
-        valid=False, file_type="",
-        error=f"Unhandled extension '.{ext}'"
-    )
+    return _validate_raster_bytes(file_bytes, ext)
+
+
+def _validate_raster_bytes(file_bytes: bytes, extension: str) -> ValidationResult:
+    from PIL import Image
+
+    expected_format = RASTER_IMAGE_TYPES[extension]
+    file_type = "png" if expected_format == "PNG" else "jpg"
+    try:
+        with Image.open(BytesIO(file_bytes), formats=[expected_format]) as image:
+            validate_raster_image(image, expected_format)
+            image.verify()
+    except (OSError, SyntaxError, ValueError, Image.DecompressionBombError):
+        return ValidationResult(False, file_type, "Invalid, animated, or oversized PNG/JPEG image")
+    return ValidationResult(True, file_type, "")
 
 
 def _validate_docx_bytes(file_bytes: bytes) -> ValidationResult:

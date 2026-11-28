@@ -1,3 +1,9 @@
+> **2026-11-12 owner-authorized implementation:** The owner explicitly requested
+> implementation of the architecture-wide source-preserving redesign. This supersedes
+> the prior documentation-only scope. Implementation scope and verification are in
+> `backend/architecture/DOCUMIND_SOURCE_PRESERVING_IMPLEMENTATION_2026-11-12.md`.
+> Historical benchmark results and unrelated data remain protected.
+
 # DocuMind --- FreeBuff Agent Operating Rules
 
 > **2026-10-30 owner-selected research direction:** Evidence completeness (RER),

@@ -184,3 +184,32 @@ def test_full_vawt_question_recovers_parent_despite_partial_term_repetition_in_s
               "ground.")
     question = "Explain Vertical Axis Wind Turbines (VAWT) with a neat diagram."
     assert select_topic_heading_path(question, (parent, leaf)) == (parent,)
+@pytest.mark.asyncio
+async def test_heading_only_focused_recovery_retains_broader_explanation(monkeypatch):
+    from contextlib import asynccontextmanager
+    from types import SimpleNamespace
+    from uuid import uuid4
+    from generation import topic_context
+    from chat.rag import SourceChunk
+
+    doc_a, doc_b, seed_id, other_id = (str(uuid4()) for _ in range(4))
+    heading = SourceChunk(seed_id, "Wind energy", .9, doc_a, "a.pdf", 1,
+                          heading_path=("Wind energy",), element_type="heading")
+    explanation = SourceChunk(other_id, "Wind energy uses moving air to turn a rotor.", .8,
+                              doc_b, "b.pdf", 1, heading_path=("Wind energy",))
+    row = {"id": seed_id, "document_id": doc_a, "chunk_index": 0, "content": "Wind energy",
+           "page": 1, "heading_path": ["Wind energy"], "section": "Wind energy",
+           "element_type": "heading"}
+
+    class DB:
+        @asynccontextmanager
+        async def begin_nested(self):
+            yield
+
+        async def execute(self, *args):
+            return SimpleNamespace(fetchall=lambda: [row])
+
+    monkeypatch.setattr(topic_context, "assemble_topic_context", lambda *args, **kwargs: ([heading, explanation], {"status": "partial"}))
+    monkeypatch.setattr(topic_context, "_explanation_rows", lambda rows, subject: rows)
+    result, _ = await topic_context.expand_topic_context(DB(), str(uuid4()), [heading, explanation], question="Explain wind energy")
+    assert explanation in result

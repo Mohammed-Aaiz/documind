@@ -28,7 +28,7 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
-from fastapi import APIRouter, Depends, HTTPException, Query, UploadFile, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Response, UploadFile, status
 from starlette.concurrency import run_in_threadpool
 from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -39,7 +39,8 @@ from auth.dependencies import CurrentUser
 from config import get_settings
 from storage.database import get_db
 from storage.file_store import save_upload, delete_upload, cleanup_new_file
-from documents.models import Document, DocumentChunk, DocumentIndexRevision
+from documents.models import Document, DocumentChunk, DocumentIndexRevision, DocumentPageExtraction
+from documents.figures import RASTER_IMAGE_TYPES, render_figure_png
 from documents.index_revisions import archive_document_index, revision_metadata, revision_sources
 from documents.ocr import OcrPolicy
 from documents.processing import (
@@ -87,7 +88,7 @@ router = APIRouter(prefix="/api/documents", tags=["documents"])
 settings = get_settings()
 logger = logging.getLogger(__name__)
 
-ALLOWED_TYPES = {"pdf", "docx", "txt"}
+ALLOWED_TYPES = {"pdf", "docx", "txt", *RASTER_IMAGE_TYPES}
 
 # Stale processing threshold: documents stuck in "processing" for longer
 # than this are considered stale and recoverable via reprocessing.
@@ -284,7 +285,8 @@ async def _process_document(
         # content: a failure to record it is logged and does not, on its own,
         # make an otherwise-complete document unusable, and the API reports the
         # absence honestly (``recorded: false``) instead of inventing rows.
-        if coverage is not None:
+        recorded_pages = False
+        if coverage is not None and file_type == "pdf":
             # Encode capped visual crops from observed layout; never repeat OCR
             # or block the API event loop while running local CPU inference.
             try:
@@ -301,8 +303,9 @@ async def _process_document(
                         "visual_embeddings": False,
                         "visual_embedding_status": "indexing_failed", "visual_patch_count": 0})
                     if page.spatial_layout else page for page in coverage.pages))
+        if coverage is not None:
             try:
-                await replace_document_page_extractions(db, doc.id, coverage.pages)
+                recorded_pages = await replace_document_page_extractions(db, doc.id, coverage.pages) > 0
             except Exception:
                 logger.exception(
                     "page-extraction provenance could not be recorded for "
@@ -312,11 +315,22 @@ async def _process_document(
 
         # Phase 1a: the document-level rule is page coverage, never "some
         # element was extracted somewhere".  A document with no usable page at
-        # all is ERROR — never PARTIAL, and never READY — and no chunks are
-        # written for it.  Unusable pages are reported in this run's result, in
-        # the log, and per page (with the fixed-vocabulary reason) in the rows
-        # written above.
+        # all has no text index. Independently recorded visual evidence can
+        # make it partially searchable without marking its text index ready.
         verdict, reason = _document_verdict(coverage)
+        visual_only = file_type in RASTER_IMAGE_TYPES or (coverage is not None and any(
+            region.get("countable_items")
+            for page in coverage.pages if page.spatial_layout
+            for region in page.spatial_layout["regions"]
+        ))
+        if verdict == "error" and visual_only and recorded_pages:
+            # A readable image can support the separate local visual path
+            # without creating a fictitious text embedding or chunk.
+            doc.status = "partial"
+            doc.embedding_status = "not_applicable"
+            doc.parser_version = PARSER_VERSIONS[file_type]
+            doc.updated_at = _now_utc()
+            return None
         if verdict == "error":
             doc.status = "error"
             doc.embedding_status = "error"
@@ -455,19 +469,20 @@ async def _process_document(
         # A missing model or malformed result
         # leaves a durable KG status but does not make the vector/structure
         # document unusable.
-        try:
-            await replace_document_knowledge_graph(
-                db,
-                user_id=doc.user_id,
-                document_id=doc.id,
-                chunks=chunk_objects,
-            )
-        except Exception:
-            logger.exception(
-                "entity relation extraction could not be recorded for document %s; "
-                "vector and structural retrieval remain available",
-                doc.id,
-            )
+        if file_type not in RASTER_IMAGE_TYPES:
+            try:
+                await replace_document_knowledge_graph(
+                    db,
+                    user_id=doc.user_id,
+                    document_id=doc.id,
+                    chunks=chunk_objects,
+                )
+            except Exception:
+                logger.exception(
+                    "entity relation extraction could not be recorded for document %s; "
+                    "vector and structural retrieval remain available",
+                    doc.id,
+                )
 
         # --- Step 6: All steps succeeded -- verdict from page coverage ---
         #
@@ -542,8 +557,9 @@ async def upload_document(
     - ERROR on any pipeline failure
     - Stale PROCESSING detection for re-uploads
     """
-    # --- 1. Read file bytes ---
-    file_bytes = await file.read()
+    # Read only enough to validate the size. Oversized uploads must not be
+    # copied in full from the spooled file into application memory.
+    file_bytes = await file.read(settings.max_upload_bytes + 1)
 
     # --- 2. Validate file size ---
     if len(file_bytes) == 0:
@@ -567,7 +583,7 @@ async def upload_document(
         )
 
     # --- 4. Validate file content (magic bytes + MIME) ---
-    validation = validate_file_bytes(file_bytes, declared_ext)
+    validation = await run_in_threadpool(validate_file_bytes, file_bytes, declared_ext)
     if not validation.valid:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -592,23 +608,12 @@ async def upload_document(
     )
     existing_doc = existing.scalar_one_or_none()
     if existing_doc is not None:
-        # Phase 3E: if the existing document is ERROR, allow reprocessing
-        # by re-running the pipeline on the existing file.
-        if existing_doc.status == "error":
-            await _process_document(
-                existing_doc, Path(existing_doc.stored_path), existing_doc.file_type, db
-            )
-            await db.commit()
-            await db.refresh(existing_doc)
-            return _doc_to_out(existing_doc)
-        # If PROCESSING and stale, allow reprocessing
-        if _is_stale_processing(existing_doc):
-            await _process_document(
-                existing_doc, Path(existing_doc.stored_path), existing_doc.file_type, db
-            )
-            await db.commit()
-            await db.refresh(existing_doc)
-            return _doc_to_out(existing_doc)
+        # Retrying through upload must use the same locking, archival and
+        # transactional replacement as explicit reprocessing. Failed runs can
+        # already have chunk rows; running ingestion directly would mix them
+        # with the replacement evidence.
+        if existing_doc.status == "error" or _is_stale_processing(existing_doc):
+            return await reprocess_document(existing_doc.id, current_user, db)
         # READY or PROCESSING (not stale): return existing
         return _doc_to_out(existing_doc)
 
@@ -675,6 +680,49 @@ async def list_documents(
 # ---------------------------------------------------------------------------
 # Detail
 # ---------------------------------------------------------------------------
+
+
+@router.get("/{document_id}/pages/{page_number}/figures/{region_id}")
+async def get_document_figure(
+    document_id: uuid.UUID,
+    page_number: int,
+    region_id: str,
+    current_user: CurrentUser,
+    db: AsyncSession = Depends(get_db),
+):
+    """Return an owned document's previously recorded source figure as PNG."""
+    if page_number < 1 or page_number > 2_147_483_647 or len(region_id) > 64:
+        raise HTTPException(status_code=404, detail="Figure not found")
+    row = (await db.execute(
+        select(Document, DocumentPageExtraction.spatial_layout)
+        .join(DocumentPageExtraction, DocumentPageExtraction.document_id == Document.id)
+        .where(Document.id == document_id, Document.user_id == current_user.id,
+               Document.file_type.in_(("pdf", *RASTER_IMAGE_TYPES)),
+               DocumentPageExtraction.page_number == page_number)
+    )).first()
+    if row is None:
+        raise HTTPException(status_code=404, detail="Figure not found")
+    doc, layout = row
+    regions = layout.get("regions", []) if isinstance(layout, dict) else []
+    figure = next((region for region in regions if isinstance(region, dict)
+                   and region.get("id") == region_id and region.get("kind") == "figure"), None)
+    if (figure is None and doc.file_type == "pdf" and region_id == "page-image"
+            and isinstance(layout, dict) and layout.get("method") == "rendered-page-ocr"):
+        figure = {"bbox": [0., 0., 1., 1.]}
+    if figure is None:
+        raise HTTPException(status_code=404, detail="Figure not found")
+    try:
+        root = settings.upload_path.resolve(strict=True)
+        owner_dir = (root / str(current_user.id)).resolve(strict=True)
+        owner_dir.relative_to(root)
+        path = Path(doc.stored_path).resolve(strict=True)
+        path.relative_to(owner_dir)
+        image = await run_in_threadpool(render_figure_png, path, page_number, figure.get("bbox"))
+    except (OSError, RuntimeError, ValueError):
+        raise HTTPException(status_code=404, detail="Figure unavailable") from None
+    return Response(content=image, media_type="image/png", headers={
+        "Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff",
+    })
 
 
 @router.get("/{document_id}", response_model=DocumentDetailResponse)
@@ -1088,9 +1136,8 @@ async def reprocess_document(
     # this in place.  ``doc.chunks`` is eagerly loaded above, so this reads the
     # persisted rows, not a lazy load.
     had_searchable_version = (
-        doc.status in ("ready", "partial")
-        and doc.embedding_status == "ready"
-        and len(doc.chunks) > 0
+        (doc.status in ("ready", "partial") and doc.embedding_status == "ready" and bool(doc.chunks))
+        or (doc.status == "partial" and doc.embedding_status == "not_applicable")
     )
     previous_row_count = len(doc.chunks)
 

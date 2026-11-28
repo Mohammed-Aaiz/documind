@@ -1,4 +1,4 @@
-"""Text/voice conversation finals preserve diagrams through provider fallback."""
+"""Original answers preserve process passages without synthesizing diagrams."""
 from types import SimpleNamespace
 from uuid import uuid4
 
@@ -14,12 +14,13 @@ from generation.types import GenerationUnavailableError
 from generation.verification import verify_with_mode
 from orchestration import service
 from reliability import routes as reliability_routes
-from tests.unit.generation.test_reliable_student_diagrams import process_sources, source_draft
+from tests.fixtures.source_answer_evidence import sufficient_sources
+from generation.source_answers import assemble_source_answer
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("provider_unavailable", [False, True])
-async def test_final_conversation_diagram_survives_generation_or_provider_fallback(
+async def test_original_process_passages_do_not_depend_on_provider_or_invent_diagram(
     db_session, create_test_user, monkeypatch, provider_unavailable,
 ):
     user = await create_test_user(email=f"diagram-{uuid4()}@example.com")
@@ -31,7 +32,7 @@ async def test_final_conversation_diagram_survives_generation_or_provider_fallba
         answer_auto_fallback=False, groq_model="test-model", groq_api_key="server-test-key",
     )
     monkeypatch.setattr("config.get_settings", lambda: settings)
-    sources = process_sources()
+    sources = sufficient_sources()
     question = "Explain VAWT with a neat diagram."
     calls = []
 
@@ -43,7 +44,7 @@ async def test_final_conversation_diagram_survives_generation_or_provider_fallba
         calls.append(kwargs)
         if provider_unavailable:
             raise GenerationUnavailableError("The provider is temporarily unavailable.")
-        yield ProviderDelta(text=source_draft(sources), model="test-model", provider="groq")
+        yield ProviderDelta(text=assemble_source_answer(question, sources, 10).answer, model="test-model", provider="groq")
         yield ProviderDelta(done=True, model="test-model", provider="groq", finish_reason="stop")
 
     async def ignore_reliability(*args, **kwargs):
@@ -58,20 +59,18 @@ async def test_final_conversation_diagram_survives_generation_or_provider_fallba
     )]
     final = events[-1]["data"]
     assert not final.abstained and final.verification["verified"]
-    assert len(calls) == 1
-    assert text_diagram_blocks(final.answer)
-    from generation.provider_prompt import prepare_prompt
-    from generation.types import AnswerFormat
-    prepared = prepare_prompt(question, sources, [], workspace="student", task="answer",
-                              answer_format=AnswerFormat.TEN, context_tokens=16384)
-    assert validate_text_diagram(final.answer, prepared.blocks, question=question)
-    assert verify_with_mode(final.answer, prepared.blocks, question=question).verified
-    assert not any("no evidence-supported figure" in warning for warning in final.warnings)
+    assert calls == []
+    assert final.engine == "source"
+    assert not text_diagram_blocks(final.answer), "No diagram exists in these source passages"
+    assert final.evidence_selection["evidencePoolWordCount"] >= final.evidence_selection["wordCount"] > 0
+    assert final.evidence_selection["answerWordTarget"] == 140
+    for unit in final.evidence_selection["units"]:
+        original = next(source for source in sources if source.chunk_id == unit["chunkId"])
+        assert original.content[unit["start"]:unit["end"]] == unit["text"]
     assert [event["data"]["text"] for event in events if event["event"] == "delta"] == [final.answer]
     saved = (await db_session.execute(select(ChatMessage).where(
         ChatMessage.session_id == session.id, ChatMessage.sender == "oracle",
     ))).scalar_one()
     assert saved.content == final.answer
     assert saved.evidence_metadata["verification"]["verified"]
-    if provider_unavailable:
-        assert final.model == "extractive-evidence-fallback"
+    assert final.model == "source-assembly-v1"

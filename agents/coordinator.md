@@ -7,6 +7,7 @@ delegation authority.
 
 ## Owns
 
+-   `compose.yaml` and `.env.example` for the owner-approved Groq Docker deployment task (2026-11-05)
 -   `CONTEXT.md`
 -   `AGENTS.md`
 -   `DOCUMIND_PROJECT_CONTEXT.md`

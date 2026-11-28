@@ -1,3 +1,35 @@
+> **2026-11-18 integration completion:** Current implementation and verification are
+> recorded in `backend/architecture/DOCUMIND_COMPLETION_2026-11-18.md`.
+> Groq is the sole product LLM; original-source answers use source-span assembly.
+> Older Ollama/DistilBERT default and graph-unimplemented statements below are
+> historical for these superseded paths. Research effectiveness remains unconfirmed.
+> **2026-11-12 owner-authorized implementation:** The owner explicitly requested
+> implementation of the architecture-wide source-preserving redesign. This supersedes
+> the prior documentation-only scope. Implementation scope and verification are in
+> `backend/architecture/DOCUMIND_SOURCE_PRESERVING_IMPLEMENTATION_2026-11-12.md`.
+> Historical benchmark results and unrelated data remain protected.
+
+> **LATEST OWNER PRODUCT CLARIFICATION — 2026-11-11.** The desired answer
+> direction is an architecture-wide redesign around source-preserving evidence
+> assembly and an independently selectable
+> simple-language presentation, with 5/10/15 marks controlling evidence depth.
+> See `backend/architecture/DOCUMIND_SOURCE_PRESERVING_DIRECTION_2026-11-11.md`.
+> This supersedes older product-objective descriptions of free-form generated
+> answers, but does not change production behavior, benchmark protocols, or gates.
+> Existing implementation and older measurements retain their actual status.
+
+> **LATEST OWNER DECISION — 2026-10-27.** The owner explicitly requested separate
+> Student and Research workspaces and chats, a frontend rebuild, Ollama as the
+> local product answer engine, and explicitly configured Groq for hosted answers.
+> The scoped override, ownership assignments, acceptance criteria and verification
+> limits are in `backend/architecture/DOCUMIND_WORKSPACE_REBUILD_2026-10-27.md`.
+> This decision supersedes older prohibitions on those provider/default-engine
+> changes. Older implementation descriptions below are historical for affected
+> paths until verified against this rebuild; they do not override this decision.
+> Models, databases and deployment availability must still be measured. The owner
+> supplied an 8 GB CPU target; the current development host was separately observed
+> to have 15.7 GiB RAM and an RTX 3050 Laptop GPU. These are not the same test target.
+
 --- PART 0: AGREED PRODUCT DIRECTION AND IMPLEMENTATION ROADMAP (2026-10-17) - see §0 ---
 DOCUMIND product objective
 Product engineering principle: research is evidence, not authorization
@@ -521,8 +553,11 @@ evidence:
   abstention/evidence gate exists (PARTIALLY IMPLEMENTED) but Gate 2 thresholds are NOT MET (§55, §60);
   the mechanism's existence is not evidence of calibrated performance.
 - **Digital-document extraction vs. OCR for scanned documents** - PDF/DOCX/TXT extraction is
-  IMPLEMENTED - VERIFIED (§55), while OCR / scanned-page extraction is NOT IMPLEMENTED and no engine
-  is selected (§54.6, §55, §61.6, Phase 5).
+  IMPLEMENTED - VERIFIED (§55). OCR for pages with no text layer is now IMPLEMENTED and MEASURED
+  with a local CPU engine (§61.6 resolved for the local scope; record
+  `backend/architecture/DOCUMIND_OCR_ENGINE_DECISION_2026-10-24.md`). It reads **text**, not
+  structure: scanned tables, handwriting and formulas are not recovered, and no vision-language
+  model is adopted.
 - **Existing mathematical handling vs. verified mathematical reasoning** - there is no
   sympy/calculator reasoning path; mathematical reasoning is NOT IMPLEMENTED and unmeasured (§55,
   Phase 8), while the extractive path's table/numeric weakness is measured (§54.1, §54.5).
@@ -1069,6 +1104,56 @@ ordinal, its headings start the run), so the aggregates did not move. Still open
 annotation artifacts, 2/42 spurious. Full unit suite **1643 passed / 23 skipped / 0
 failed**. Pre-existing and unrelated: Alembic revision `008` emits `JSONB` and cannot run
 on the SQLite test database, failing 4 integration tests (DATABASE_AGENT).
+
+## 0.9 DUPLEX VOICE TRANSPORT - WEBRTC + SERVER-SIDE SILERO VAD (2026-10-24) - IMPLEMENTED, MEASURED LOCALLY
+
+**Decision:** the `WS /api/voice/stream` transport was **replaced**, not kept alongside, by a
+WebRTC peer connection (`aiortc` 1.14.0). One voice transport, not two.
+
+**What is implemented**
+
+- `POST /api/voice/webrtc/offer` — JSON SDP offer/answer. The browser creates the `control`
+  data channel in its offer; an SDP answer cannot add an SCTP media section, so the server
+  rejects an offer without it with an explicit `400` instead of running a call whose events
+  could never reach the client.
+- `PiperAudioStreamTrack` (`backend/voice_webrtc.py`) — PCM → 16 kHz mono `av.AudioFrame`s on
+  a continuous 20 ms monotonic clock. A partial tail is padded and an underrun yields a
+  silent frame, so PTS never jumps; the turn awaits playback before reporting `listening`
+  (otherwise a barge-in would arrive after the turn had already ended).
+- `backend/voice_vad.py` — Silero v5 ONNX on the already-pinned onnxruntime **CPU** provider
+  (no torch, no VRAM): per-stream recurrent state, 512-sample windows with the reference
+  64-sample context. Defaults: threshold 0.5, end-of-turn 700 ms silence after ≥200 ms of
+  speech.
+- **Barge-in** — sustained speech while a turn is generating or speaking cancels the turn
+  task, clears the queued audio, emits `{"type":"interrupted","reason":"vad"}` and returns
+  to listening; the same utterance becomes the next question.
+- `src/lib/voiceStream.ts` — `RTCPeerConnection` client. The microphone is attached with
+  `replaceTrack` (one negotiation per call, no re-offer per turn) and the remote track is
+  played by an `<audio>` element. `src/lib/voiceActivity.ts` (client-side VAD) was deleted
+  with the socket, so client and server can no longer disagree about turn-taking.
+
+**Offline by construction:** `RTCPeerConnection(RTCConfiguration(iceServers=[]))` on the
+server and `{ iceServers: [] }` in the browser — host candidates only, no STUN/TURN, no
+external egress. STT is the provisioned local Whisper, TTS the provisioned local Piper voice.
+
+**Measured (2026-10-24, this machine, real backend + real aiortc client):** ICE connected; a
+Piper-synthesised question was transcribed verbatim by local Whisper; the extractive answer
+("six calendar months") was returned and spoken through the track (44 speech frames, peak
+20829 of 32767, ~0.86 s of audio); speech over the answer produced `interrupted`
+(`reason: "vad"`) and the client returned to listening. Verification: 1814 unit tests passed
+(23 skipped), 7 WebRTC offer tests passed including a real SDP handshake, 49 frontend tests
+passed, `npm run build` clean.
+
+**Limitations - do not overstate**
+
+- Not measured on a physical microphone or a real browser in this workspace: the verification
+  client is aiortc, and browser capture/playback is covered by jsdom fakes only.
+- Barge-in **latency** is not benchmarked. Speech-start → `interrupted` measured ~0.5 s with
+  the TTS thread idle, but in one run Piper synthesis held the GIL and the event loop was
+  starved for ~3.3 s. The cancellation is verified; the latency is not.
+- Host-candidate-only ICE cannot traverse NAT. A remote deployment needs TURN, which is out of
+  scope while local evaluation must stay offline.
+- `av==16.1.0` is pinned by `aiortc`'s `av<17` constraint (aiortc requires `av<17`).
 
 ---
 # 1. PROJECT IDENTITY
@@ -2101,8 +2186,9 @@ If voice functionality is not currently implemented in the production code:
 DO NOT pretend it exists.
 
 [CORRECTED 2026-10-09 - see Part II §55/§62] Voice is implemented in the production code:
-local Whisper STT and gTTS TTS in `backend/voice.py` (TTS is an external network service).
-Implement it only when explicitly tasked.
+local Whisper STT and TTS in `backend/voice.py`.
+[CORRECTED 2026-10-23] TTS defaults to the provisioned local Piper voice
+(`TTS_ENGINE=local`, offline, CPU, WAV); gTTS remains an opt-in external-network engine.
 
 ---
 
@@ -2195,9 +2281,11 @@ Production deployment hardening is still required.
 image classifier; it is a classification, not forensic proof, and its accuracy beyond the
 model card remains UNVERIFIED.
 
-[CORRECTED 2026-10-09 - see Part II §55] Voice is implemented (local Whisper STT, gTTS TTS).
+[CORRECTED 2026-10-09 - see Part II §55] Voice is implemented (local Whisper STT, TTS).
 Real-inference end-to-end verification is skipped when the Whisper artifact is absent, so
 those paths remain UNVERIFIED when the model is not provisioned.
+[CORRECTED 2026-10-23] TTS now defaults to a local Piper voice (offline, CPU); its real
+inference is measured — see `backend/architecture/DOCUMIND_LOCAL_TTS_EVALUATION_2026-10-23.md`.
 
 ---
 
@@ -2692,8 +2780,9 @@ source refs, `retrievalPath`, `fusionScore`, structural hops, evidence kind and
 evidence-sufficiency provenance (`backend/reliability/`).
 
 **53.11 Verification / voice** — image media verification implemented (local ViT); voice
-STT (local Whisper) and TTS (gTTS — **external network service**) implemented in
-`backend/voice.py`. See §62 for why §33–§36 of this file are stale here.
+STT (local Whisper) and TTS (local Piper voice by default; gTTS — **external network
+service** — only when `TTS_ENGINE=gtts`) implemented in `backend/voice.py`. See §62 for
+why §33–§36 of this file are stale here.
 
 **53.12 Evaluation** — physically separate research evaluation under `backend/evaluation/`
 (offline deterministic `structure_eval.py` + production-aligned A/B/C/D ablation runner +
@@ -2714,7 +2803,7 @@ experiments; table/list/numeric categories reached 0% EM (`backend/architecture/
 3. **Persisted structure-element ranking does not change production top-k at the current weights** — mathematically impossible at 0.70/0.30 (`max structural-only = 0.30/61 = 0.004918` < `weakest semantic top-5 = 0.70/65 = 0.010769`) (`backend/evaluation/reports/structure_element_measurement_report.md`).
 4. **A calibrated prior (0.50/0.50) is PROMISING but harness-only and not independently replicated.** Held-out confirmation showed positive retrieval deltas on the DISCRIMINATING subset (ΔRecall@5 +0.0735, ΔnDCG@5 +0.0406, zero harmful transitions), but the weight was injected inside the harness, production remains 0.70/0.30, and the split is not never-seen data (`backend/evaluation/reports/structure_confirmation_report.md`).
 5. **Table-row evidence reaches QA context rarely** — 1 of 5 teacher-demo questions; zero answer changes; explicitly not a powered claim (`backend/evaluation/reports/table_evidence_measurement_report.md`).
-6. **No OCR / scanned-document support.** Phase audits state "Scanned PDFs (no OCR capability)"; no OCR library exists in production or `requirements.txt` (§55).
+6. **OCR is text-only.** A local RapidOCR fallback (2026-10-24) reads pages with no text layer — measured CER 0.000 on 300-dpi digital-quality scans, 2.9 s/page, 745 MiB peak, 0 VRAM — but it recovers text, not structure: scanned tables, columns, headings, handwriting and formulas are not reconstructed. Per-page provenance **is** persisted (`page_extractions`, migration `009`, exposed as `pages` on `GET /api/documents/{id}/insights`), though only for documents ingested after that revision and as evidence only — nothing in retrieval reads it (`backend/architecture/DOCUMIND_OCR_ENGINE_DECISION_2026-10-24.md` §5.1).
 7. **No chart/layout understanding, no document-manipulation detection, no mathematical reasoning path** (§55).
 8. **SQLite test suite is not an end-to-end proof** — it does not exercise pgvector, the real QA model, voice or media verification (`CONTEXT.md` §6).
 9. **Docker runtime is unverified** (static config validated; no Docker engine on the dev host) (`README.md` §12).
@@ -2741,7 +2830,7 @@ experiments; table/list/numeric categories reached 0% EM (`backend/architecture/
 | Reliability / provenance snapshot | **IMPLEMENTED — VERIFIED** | `backend/reliability/` |
 | Image media verification (local ViT) | **IMPLEMENTED** (accuracy beyond model card **UNVERIFIED**; classification, not forensic proof) | `backend/verification/`, README §5 |
 | Voice STT (local Whisper) | **IMPLEMENTED**; real-inference E2E **UNVERIFIED** when the model artifact is absent (tests skip) | `backend/voice.py`, tests |
-| Voice TTS (gTTS) | **IMPLEMENTED** — external network service | `backend/voice.py` |
+| Voice TTS | **IMPLEMENTED** — local Piper voice by default (offline, CPU, 0 VRAM; measured 0.15–0.2 s / 46 chars, ~0.34 GiB peak RSS); gTTS remains opt-in (`TTS_ENGINE=gtts`) — external network service | `backend/voice.py`, `backend/architecture/DOCUMIND_LOCAL_TTS_EVALUATION_2026-10-23.md` |
 | Research evaluation harness (offline + production-aligned) | **IMPLEMENTED — VERIFIED** | `backend/evaluation/` |
 | Frozen benchmark v1 (182 / 140 / 42) | **IMPLEMENTED — VERIFIED** (checksum matched 2026-10-09) | `backend/phases/phase4f/phase4f_5d/benchmark/` |
 | Docker production stack | **PARTIALLY IMPLEMENTED** — static config validated; **runtime UNVERIFIED** | `compose.yaml`, README §12 |
@@ -2750,13 +2839,16 @@ experiments; table/list/numeric categories reached 0% EM (`backend/architecture/
 | Exam-answer engine (5/10/15 marks) | **IMPLEMENTED — MEASURED** on the graded fixture (words 17/49/73, key-fact recall 0.62/0.77/0.93, all SUPPORTED); depth is bounded by evidence breadth, so identical output is still possible where only one point is supported | `backend/generation/planning.py`, `backend/evaluation/reports/mark_depth_2026-10-17/` |
 | Question-**type** classification / answer planning | **PARTIALLY IMPLEMENTED**: deterministic planner (`generation/planning.py`); the Brain does not route through it yet | `backend/generation/planning.py`, `backend/brain/classifier.py` |
 | Mathematical reasoning / tool-assisted calculation | **NOT IMPLEMENTED** | no sympy/calculator path; ROADMAP Phase 4 |
-| OCR / scanned-page extraction | **NOT IMPLEMENTED** | ROADMAP Phase 3 (audit first) |
+| OCR / scanned-page extraction | **IMPLEMENTED — MEASURED (text only)** (2026-10-24): local RapidOCR/ONNX fallback for pages with no usable text layer; CER 0.000 on 300-dpi digital-quality scans, 2.9 s/page, 745 MiB peak RSS, 0 VRAM; identical coverage/verdict rules, `ocr_failed_all_pages` vs `no_text_layer_ocr_disabled` distinguished. Per-page provenance persisted per page (`page_extractions`, migration `009`) and exposed at `GET /api/documents/{id}/insights` → `pages` + in the document panel (2026-10-24). Limits: text only — no tables/columns/headings/handwriting/formulas, provenance is evidence-only and absent for pre-`009` documents, stored confidence is mean line confidence (not calibrated accuracy), no vision-language tier. Record: `backend/architecture/DOCUMIND_OCR_ENGINE_DECISION_2026-10-24.md` | `backend/documents/ocr.py`, `backend/documents/processing.py`, `backend/documents/page_extractions.py`, `backend/documents/insights.py`, `backend/config.py`, `backend/migrations/versions/009_add_page_extractions.py` |
 | Chart / figure understanding | **NOT IMPLEMENTED** | ROADMAP Phase 6 |
 | Patch-level visual embeddings | **NOT IMPLEMENTED** | ROADMAP Phase 3/6 |
 | Document-manipulation / tamper detection | **NOT IMPLEMENTED** | distinct from image media verification |
 | Knowledge-graph (entity–relation–entity) extraction / true GraphRAG | **NOT IMPLEMENTED** | current graph is document-native structure only (§53.6); ROADMAP Phase 5 |
 | Multi-hop entity reasoning | **NOT IMPLEMENTED** | research; ROADMAP Phase 5 |
-| Measured local hardware / peak memory requirements | **NOT MEASURED** | §58 |
+| Stateful conversation (LangGraph turn + Redis memory) | **IMPLEMENTED** (2026-10-22) for the new `/api/conversation/*` and (since 2026-10-24) the WebRTC duplex voice surfaces only: LangGraph turn (history → resolve → retrieve → rerank → generate → remember), user-scoped Redis lists with TTL/trim, honest in-process fallback reported as `memoryBackend:"memory"`. **Not** the default chat path, and `POST /api/chat/ask` is unchanged. Measured (2026-10-22/23): `Qwen/Qwen2.5-1.5B-Instruct` loads in 4-bit NF4 on the RTX 3050 at **1155 MiB** allocator / **1276 MiB** driver peak (load 16.8 s; 10-mark answer 3.9 s), and **1573 MiB** driver peak for a 15-mark `--stress` case under the strict **3000 MiB ceiling** enforced in `generation.causal` (it raises `VramBudgetExceeded` above the ceiling and caps prompt tokens at 2560 / decode at 640, so the worst case measured 2129 MiB) and in `scripts/measure_conversation_vram.py` (non-zero exit above 3000 MiB); earlier CPU run used 0.5B fp32 (2.17 GB RSS, 2.9 s). Redis is not running in this workspace (in-process fallback reported as `memoryBackend:"memory"`). Eval triad measured on the real E2E path, **not** on the frozen benchmark: faithfulness **0.60**, answer relevance **0.2659**, context precision **0.5611** over six questions — deterministic judge, **not** Ragas/TruLens, and bare spans are unscoreable (`DOCUMIND_STATEFUL_CONVERSATION_2026-10-22.md` §6c) | `backend/session/`, `backend/orchestration/`, `backend/conversation/`, `backend/generation/causal.py`, `backend/architecture/DOCUMIND_STATEFUL_CONVERSATION_2026-10-22.md` |
+| Graph-expanded 15-mark evidence (Phase 3/6) | **IMPLEMENTED — MEASURED (latency only; answer quality not re-benchmarked)** (2026-10-24): a 15-mark request retrieves as before, then appends up to 4 one-hop structural neighbours of its top 3 chunk seeds from the persisted `document_graph_edges` graph (user-scoped join at every hop, bounded to 6 neighbours, no new retrieval path), and the prompt renders evidence as `<Evidence_Hierarchy>` grouped by document → heading path with the parent heading, plus a five-step rubric in the plan. Migration `010` adds the reverse `(target_chunk_id, relation)` and `(target_element_id, relation)` indexes; `EXPLAIN` with the index enabled shows an Index Scan for the reverse predicate. Measured: expansion **2.1 ms median** / 14.4 ms cold on the dev database; prompt contains the hierarchy tag with real ingested documents. Limits: one hop only (no multi-hop reasoning), heading parents come from `heading_path` and are absent for legacy chunks, the frozen extractive benchmark was **not** re-run, 5/10-mark retrieval is unchanged, and an expansion failure degrades to the retrieved evidence with a logged warning rather than failing the request | `backend/graph/service.py`, `backend/generation/service.py`, `backend/generation/planning.py`, `backend/generation/causal.py`, `backend/migrations/versions/010_add_graph_edge_indexes.py` |
+| Duplex voice transport (WebRTC) + server-side Silero VAD barge-in | **IMPLEMENTED — MEASURED LOCALLY** (2026-10-24) | `POST /api/voice/webrtc/offer` replaces the removed `WS /api/voice/stream` — one transport, not two. `aiortc` peer connection with **host ICE only** (`iceServers=[]`, no STUN/TURN, no external egress); `PiperAudioStreamTrack` emits 16 kHz mono `av.AudioFrame`s on a continuous 20 ms clock (partial tail padded, underflow silent, so PTS never jumps); Silero v5 ONNX on the existing onnxruntime **CPU** provider (per-stream recurrent state, 512-sample windows, threshold 0.5) decides turn end and barge-in; sustained speech during generation or speech cancels the turn task, clears queued audio and emits `interrupted` (`reason: "vad"`). Verified with a real aiortc client against the real backend with provisioned local models: ICE connected, a Piper-synthesised question was transcribed verbatim, the extractive answer was spoken through the track, barge-in cancelled it. Limits: not measured on a physical microphone or a real browser (jsdom fakes only); barge-in **latency** not benchmarked (~0.5 s observed once with the TTS thread idle, ~3.3 s event-loop starvation under Piper synthesis in one run); host-candidate ICE cannot cross NAT. Record: §0.9 — `backend/voice_webrtc.py`, `backend/voice_vad.py`, `src/lib/voiceStream.ts` |
+| Measured local hardware / peak memory requirements | **MEASURED** (2026-10-22, `torch 2.13.0+cu126`): 1.5B in 4-bit NF4 on the RTX 3050 — **1155 MiB** `torch.cuda.max_memory_allocated`, **1276 MiB** driver peak (`nvidia-smi` used: 0 before / 1218 after load / 1276 after generation), load 16.8 s. Under the strict **3000 MiB ceiling** (2026-10-24): the 15-mark `--stress` case (1440-token prompt, answer stopped at ~40 tokens) peaks at **1573 MiB** driver-reported; with 640 new tokens forced, 2048 prompt tokens peak at **1815 MiB**, 2560 at **2129 MiB** (the shipped cap), 3072 at **2481 MiB**, and the old 4096 cap at **3433 MiB** — over the ceiling, which is why the cap was lowered. `generation.causal` raises `VramBudgetExceeded` above the ceiling, so sustained context scaling cannot silently overshoot. CPU float32 control: process RSS 189 → 2169 MiB on load, 2377 MiB peak. These are one machine's figures, not a guarantee; on CPU-only torch or without `bitsandbytes` the engine falls back to float32 CPU and reports so | `backend/architecture/DOCUMIND_STATEFUL_CONVERSATION_2026-10-22.md` §6b, §58 |
 
 A capability is **not** "implemented" because it appears in a design document
 (`backend/architecture/phase4f_6/TARGET_ARCHITECTURE.md` is a target, not a build).
@@ -2953,8 +3045,11 @@ evaluation population. No expected result may be presented as measured.
 4. **Persisted chunk↔structure mapping** — persist a parent/child link, or reuse the
    existing structure graph, without fabricating a chunk→element correspondence.
 5. **Query expansion method** — template-based vs model-based rewriter.
-6. **OCR approach** — which engine, and whether OCR belongs in the production path or an
-   experimental path first.
+6. **OCR approach** — **RESOLVED 2026-10-24 for the local scope only:** `rapidocr` 3.10.0 on the
+   ONNX Runtime, CPU-only, in the production ingestion path, invoked per page only when the page has
+   no usable text layer (record: `backend/architecture/DOCUMIND_OCR_ENGINE_DECISION_2026-10-24.md`).
+   Still open: a vision-language/table-structure tier for scanned tables and layout, and hosted OCR
+   APIs (not approved — §04 of `AGENTS.md` forbids external model fallbacks).
 7. **Mathematical reasoning tooling** — symbolic/calculator approach and how far reasoning
    is tool-supported vs evidence-grounded.
 8. **Graph schema for true GraphRAG** — entity/relation schema and provenance model.
@@ -2970,7 +3065,7 @@ Recorded so the context can be corrected **without silently erasing historical d
 
 | # | Document | Stale/incorrect statement | Corrected reality (2026-10-09) |
 |---|---|---|---|
-| D-1 | `CONTEXT.md` §5 (and §2 "NOT IMPLEMENTED" list) | lists voice as **not implemented** ("no Whisper/gTTS") | Voice STT (local Whisper) and TTS (gTTS) **are implemented** — `backend/voice.py`, `src/lib/api.ts`, integration tests |
+| D-1 | `CONTEXT.md` §5 (and §2 "NOT IMPLEMENTED" list) | lists voice as **not implemented** ("no Whisper/gTTS") | Voice STT (local Whisper) and TTS (local Piper by default, gTTS opt-in) **are implemented** — `backend/voice.py`, `src/lib/api.ts`, integration tests |
 | D-2 | `DOCUMIND_PROJECT_CONTEXT.md` §34/§35/§36 | voice + media verification "must be verified before claiming completion" / "partially implemented" | Both are implemented and exercised by tests; media verification is a classification (not forensic proof) |
 | D-3 | `README.md` §11 | migration head cited as **006** | Actual head is **007_add_table_rows.py** (`alembic heads` → `007 (head)`) |
 | D-4 | `CONTEXT.md` §2 and `README.md` §10 | show a repo-root `stitch_documind_futuristic_3d_ui/` wrapper | No such directory exists at the root; the frontend is `src/` at the repository root (the label is a naming artifact, not a path) |
@@ -2979,6 +3074,7 @@ Recorded so the context can be corrected **without silently erasing historical d
 | D-7 | This file (§1–§49) | describes the product without the structure-aware / dual-path / GraphRAG research direction | The current direction is recorded in Part II (§52, §57); §1–§49 remain as history |
 | D-8 | `README.md`/`PRD.md`/`ARCHITECTURE.md` | present "dual-path GraphRAG" as an implemented capability | Only the **document-native structure graph** is implemented; entity-relation knowledge-graph GraphRAG is **NOT IMPLEMENTED** (§53.6, §55) |
 | D-9 | `CONTEXT.md` §5 (pre-reset) | listed document **insights** as not implemented | Insights **are implemented** — `backend/documents/insights.py`, route `GET /api/documents/{id}/insights`, integration test `tests/integration/documents/test_document_insights.py` |
+| D-10 | `DOCUMIND_STATEFUL_CONVERSATION_2026-10-22.md` §2, `DOCUMIND_LOCAL_TTS_EVALUATION_2026-10-23.md` §3 | describe `WS /api/voice/stream` as the voice transport | **Historical.** Since 2026-10-24 that endpoint no longer exists; the transport is `POST /api/voice/webrtc/offer` (§0.9, `DOCUMIND_WEBRTC_VOICE_2026-10-24.md`). The TTS engine decision in the 2026-10-23 record still stands — only its transport line is stale |
 
 ---
 

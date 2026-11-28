@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { apiDeleteDocument, apiListDocuments, apiUploadDocument, apiReprocessDocument, ApiDocument } from '../../lib/api';
 import type { DocumentFile, DocumentStatus } from '../../types';
+import { SOURCE_UPLOAD_EXTENSIONS } from './config';
 
 const statuses: DocumentStatus[] = ['uploading', 'processing', 'ready', 'partial', 'error'];
 function documentFile(doc: ApiDocument): DocumentFile {
@@ -18,28 +19,73 @@ export function useDocuments(identity: string) {
   const [reprocessing, setReprocessing] = useState<string | null>(null);
   const identityRef = useRef(identity); identityRef.current = identity;
   const mutation = useRef(0);
-  const refreshRequest = useRef(0);
+  const refreshRequest = useRef<{ abort: AbortController; version: number; promise: Promise<void> } | null>(null);
   const refreshFiles = useCallback(async () => {
-    if (!identity) return;
+    if (!identity || identityRef.current !== identity) return;
     const version = mutation.current;
-    const request = ++refreshRequest.current;
+    const pending = refreshRequest.current;
+    if (pending?.version === version) return pending.promise;
+    pending?.abort.abort();
+    const abort = new AbortController();
     setFilesLoading(true);
-    try { const documents = await apiListDocuments(); if (identityRef.current === identity && version === mutation.current && request === refreshRequest.current) { setFiles(documents.map(documentFile)); setListError(null); } }
-    catch (error) { if (identityRef.current === identity && request === refreshRequest.current) setListError(error instanceof Error ? error.message : 'Could not load your documents.'); }
-    finally { if (identityRef.current === identity && request === refreshRequest.current) setFilesLoading(false); }
+    const current = () => !abort.signal.aborted && identityRef.current === identity && refreshRequest.current?.abort === abort;
+    const promise = Promise.resolve().then(async () => {
+      if (!current()) return;
+      try {
+        const documents = await apiListDocuments(abort.signal);
+        if (current() && version === mutation.current) {
+          const next = documents.map(documentFile);
+          setFiles((previous) => previous.length === next.length && next.every((doc, index) => {
+            const prior = previous[index];
+            return prior.id === doc.id && prior.name === doc.name && prior.type === doc.type &&
+              prior.size === doc.size && prior.chunkCount === doc.chunkCount && prior.status === doc.status;
+          }) ? previous : next);
+          setListError(null);
+        }
+      } catch (error) {
+        if (current() && version === mutation.current) setListError(error instanceof Error ? error.message : 'Could not load your documents.');
+      } finally {
+        if (current()) {
+          refreshRequest.current = null;
+          setFilesLoading(false);
+        }
+      }
+    });
+    refreshRequest.current = { abort, version, promise };
+    return promise;
   }, [identity]);
-  useEffect(() => { mutation.current++; setFiles([]); setUploading(false); setFilesLoading(false); setUploadError(null); setListError(null); setReprocessing(null); if (identity) void refreshFiles(); }, [identity, refreshFiles]);
   useEffect(() => {
-    if (!files.some((file) => file.status === 'processing')) return;
-    const timer = window.setInterval(() => void refreshFiles(), 4000);
-    return () => window.clearInterval(timer);
-  }, [files, refreshFiles]);
+    identityRef.current = identity;
+    mutation.current++;
+    setFiles([]); setUploading(false); setFilesLoading(false); setUploadError(null); setListError(null); setReprocessing(null);
+    if (identity) void refreshFiles();
+    return () => {
+      if (identityRef.current === identity) identityRef.current = '';
+      refreshRequest.current?.abort.abort();
+      refreshRequest.current = null;
+    };
+  }, [identity, refreshFiles]);
+  const hasProcessingFiles = files.some((file) => file.status === 'processing');
+  useEffect(() => {
+    if (!hasProcessingFiles || !identity) return;
+    const refreshVisible = () => { if (!document.hidden) void refreshFiles(); };
+    const timer = window.setInterval(refreshVisible, 4000);
+    document.addEventListener('visibilitychange', refreshVisible);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', refreshVisible);
+    };
+  }, [hasProcessingFiles, identity, refreshFiles]);
   const addFiles = useCallback(async (raw: File[]) => {
     if (!identity) return;
-    mutation.current++; setUploading(true); setUploadError(null);
+    setUploading(true); setUploadError(null);
     for (const file of raw) {
       if (identityRef.current !== identity) return;
-      if (!/\.(pdf|docx|txt)$/i.test(file.name)) { setUploadError('Choose a PDF, DOCX, or TXT file.'); continue; }
+      const extension = /\.[^.]+$/.exec(file.name.toLowerCase())?.[0];
+      if (!extension || !SOURCE_UPLOAD_EXTENSIONS.includes(extension)) {
+        setUploadError('Choose a PDF, DOCX, TXT, PNG, or JPEG file.');
+        continue;
+      }
       try { const uploaded = documentFile(await apiUploadDocument(file)); if (identityRef.current === identity) { mutation.current++; setFiles((items) => [uploaded, ...items.filter((item) => item.id !== uploaded.id)]); } }
       catch (error) { if (identityRef.current === identity) setUploadError(error instanceof Error ? error.message : 'Upload failed.'); }
     }
@@ -51,7 +97,7 @@ export function useDocuments(identity: string) {
   }, [identity]);
   const reprocessFile = useCallback(async (id: string) => {
     if (reprocessing) return;
-    mutation.current++; setReprocessing(id); setUploadError(null);
+    setReprocessing(id); setUploadError(null);
     try {
       const document = documentFile(await apiReprocessDocument(id));
       if (identityRef.current === identity) { mutation.current++; setFiles((items) => items.map((item) => item.id === id ? document : item)); }

@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import re
 import time
 from collections import OrderedDict
 from dataclasses import dataclass
@@ -42,6 +43,34 @@ _SYSTEM = (
 
 def clear_router_cache() -> None:
     _cache.clear()
+
+
+def is_relational_query(question: str) -> bool:
+    return bool(re.search(
+        r"\b(?:connect(?:s|ed|ion|ions)?|relat(?:ed|ion|ions|ionship|ionships)|"
+        r"link(?:s|ed)?|depend(?:s|ent|ency|encies)?|multi[- ]hop|path between)\b", question.lower()))
+
+
+def route_query_locally(question: str) -> RoutingDecision:
+    """Conservative, reproducible routing without sending queries to a provider.
+
+    These cues choose discovery paths, not answerability. Ambiguous questions
+    search both indexes; a graph miss still receives semantic rescue downstream.
+    """
+    from generation.planning import classify_question
+    text = question.strip().lower()
+    if not text or len(text) > 2000:
+        raise ValueError("Question must contain 1 to 2000 characters.")
+    relation = is_relational_query(text)
+    if relation:
+        explanatory = bool(re.search(r"\b(?:explain|why|compare|contrast|describe|discuss)\b", text))
+        path = "both" if explanatory else "graph"
+        reason = "Relationship cues require graph discovery" + (" and explanatory text." if explanatory else ".")
+    elif classify_question(text) != "explanation" or re.match(r"^(?:summari[sz]e|explain|describe)\b", text):
+        path, reason = "semantic", "Direct conceptual or factual question uses text discovery."
+    else:
+        path, reason = "both", "Ambiguous question searches both available indexes."
+    return RoutingDecision(path, reason, "local-rules")
 
 
 async def route_query(question: str, *, settings=None) -> RoutingDecision:

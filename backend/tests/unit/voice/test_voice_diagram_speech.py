@@ -51,6 +51,7 @@ async def test_real_turn_sends_full_written_answer_but_never_speaks_the_drawing(
     instance = SimpleNamespace(
         _turn_generation=0, user_id="test-owner", session_id="test-session",
         answer_format="10", workspace="student", task="answer",
+        answer_mode="original", document_ids=None,
         _transcribe=AsyncMock(return_value=("Explain wind power with a diagram.", "en", 1.0)),
         send=AsyncMock(), send_status=AsyncMock(), send_error=AsyncMock(),
         _stream_speech=AsyncMock(), _wait_for_playback=AsyncMock(),

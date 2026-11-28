@@ -1,3 +1,10 @@
+> **Current answer experience — 2026-11-12:** Source wording is the default.
+> Offer original and simple language independently of 5/10/15-mark evidence depth.
+> Show the original evidence alongside simplified text, source citations, selection
+> limits and any rejected/unavailable simplification. Marks indicate requested depth,
+> never a guaranteed grade or a requirement to invent extra words. Historical
+> generation-first descriptions below are superseded for this answer experience.
+
 # DocuMind --- Product & UX Design Specification
 
 ## Current design decision — 2026-10-27

@@ -1,8 +1,8 @@
 import React, { useState } from 'react';
 import { useAuth } from '../context/AuthContext';
-import { Icon } from '../features/workspace/WorkspaceSidebar';
+import { Icon } from '../components/common/Icon';
 
-export const LoginPage: React.FC<{ onLoginSuccess: () => void }> = ({ onLoginSuccess }) => {
+export const LoginPage: React.FC = () => {
   const { login, register } = useAuth();
   const [creating, setCreating] = useState(false);
   const [name, setName] = useState('');
@@ -27,7 +27,6 @@ export const LoginPage: React.FC<{ onLoginSuccess: () => void }> = ({ onLoginSuc
     try {
       if (creating) await register(name.trim(), email.trim(), password);
       else await login(email.trim(), password);
-      onLoginSuccess();
     } catch (reason) {
       setError(reason instanceof TypeError ? 'Cannot reach DocuMind. Check that the backend is running and try again.' : reason instanceof Error ? reason.message : 'Could not sign in. Please try again.');
     } finally { setLoading(false); }

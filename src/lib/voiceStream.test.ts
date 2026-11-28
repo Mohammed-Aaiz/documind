@@ -327,9 +327,19 @@ describe('VoiceStreamClient negotiation', () => {
       answerFormat: '10',
       workspace: 'student',
       task: 'answer',
+      answerMode: 'original',
+      documentIds: null,
     });
 
     expect(client.phase).toBe('idle');
+  });
+
+  it.each([{ documentIds: [] }, { documentIds: ['doc-1'] }])('passes explicit source selection in the voice offer: %j', async ({ documentIds }) => {
+    const client = new VoiceStreamClient('session-1', '10', {}, 'student', 'answer', 'simple', documentIds);
+    await client.connect();
+    const call = (fetch as unknown as { mock: { calls: [string, RequestInit][] } }).mock.calls[0];
+    expect(JSON.parse(String(call[1].body))).toMatchObject({ answerMode: 'simple', documentIds });
+    client.close();
   });
 
   it('says so when the browser has no WebRTC stack', async () => {

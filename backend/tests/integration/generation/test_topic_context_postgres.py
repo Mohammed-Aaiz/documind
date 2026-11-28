@@ -21,7 +21,8 @@ from sqlalchemy.dialects import postgresql
 
 from chat.rag import SourceChunk
 from generation.topic_context import (
-    _TOPICS, assemble_topic_context, select_topic_heading_path, select_topic_window_subject,
+    _EXPLANATION_SECTION, _TOPICS, assemble_topic_context, expand_topic_context,
+    select_topic_heading_path, select_topic_window_subject,
 )
 
 
@@ -31,8 +32,8 @@ pytestmark = pytest.mark.skipif(
 )
 OWNER, OTHER, DOC, FOREIGN_DOC = [str(UUID(int=i)) for i in range(1, 5)]
 DOCUMENTS = [
-    {"id": DOC, "user_id": OWNER, "name": "energy.pdf", "status": "ready"},
-    {"id": FOREIGN_DOC, "user_id": OTHER, "name": "private.pdf", "status": "ready"},
+    {"id": DOC, "user_id": OWNER, "name": "energy.pdf", "status": "ready", "embedding_status": "ready"},
+    {"id": FOREIGN_DOC, "user_id": OTHER, "name": "private.pdf", "status": "ready", "embedding_status": "ready"},
 ]
 
 
@@ -51,7 +52,7 @@ def execute_fixture_query(query, chunks, documents, **parameters):
     # PostgreSQL; no CREATE, INSERT, DELETE or temporary table is needed.
     fixture_ctes = """WITH documents AS (
       SELECT * FROM jsonb_to_recordset(CAST(:fixture_documents AS jsonb))
-      AS d(id uuid, user_id uuid, name text, status text)
+      AS d(id uuid, user_id uuid, name text, status text, embedding_status text)
     ), document_chunks AS (
       SELECT * FROM jsonb_to_recordset(CAST(:fixture_chunks AS jsonb))
       AS c(id uuid, document_id uuid, chunk_index integer, content text, page integer,
@@ -77,9 +78,11 @@ def execute_fixture_query(query, chunks, documents, **parameters):
          "psql", "-X", "-q", "-A", "-t", "-v", "ON_ERROR_STOP=1",
          "-U", os.environ.get("DOCUMIND_TEST_POSTGRES_USER", "documind"),
          "-d", os.environ.get("DOCUMIND_TEST_POSTGRES_DB", "documind")],
-        input=sql, capture_output=True, text=True, timeout=30, check=False,
+        # Byte input preserves LF within SQL string literals on Windows. The
+        # stored JSON fixture's escaped newlines must equal the query parameter.
+        input=sql.encode("utf-8"), capture_output=True, timeout=30, check=False,
     )
-    assert result.returncode == 0, result.stderr
+    assert result.returncode == 0, result.stderr.decode("utf-8", errors="replace")
     return json.loads(result.stdout.strip())
 
 
@@ -146,6 +149,172 @@ def test_broad_topic_recovers_parent_details_without_adjacent_or_foreign_topics(
     assert [(item.content, item.page, item.document_id) for item in expanded] == [
         (row["content"], row["page"], DOC) for row in rows[:3]
     ]
+
+
+@pytest.mark.asyncio
+async def test_diagram_overview_recovers_contiguous_subject_only_through_real_sql():
+    root = "CONVERSION\nWind Energy"
+    banner = "[Date]\nWind, Tidal and Ocean Thermal Energy"
+    rows = [
+        chunk(0, [banner, "Tidal generation"], "Tides are predictable unlike wind energy."),
+        chunk(1, [root], root),
+        chunk(2, [root], "Wind energy converts the motion of air into usable power."),
+        chunk(3, [root, "Horizontal rotor (HAWT)"], "Horizontal axis wind turbine (HAWT)"),
+        chunk(4, [banner], banner),
+        chunk(5, [banner, "Working of HAWT"], "Working of HAWT"),
+        chunk(6, [banner, "Working of HAWT"], "The rotor turns a shaft connected to the generator."),
+        chunk(7, ["Ocean Thermal Generation"], "Ocean Thermal Generation"),
+        chunk(8, ["Ocean Thermal Generation"], "A temperature difference drives the circulation system."),
+        chunk(9, [root], root),
+        chunk(10, [root], "Wind energy can be measured using a separate simulation exercise."),
+    ]
+    for row, page in zip(rows, [9, 10, 10, 10, 11, 11, 11, 12, 12, 13, 13]):
+        row["page"] = page
+    for index in [1, 3, 4, 5, 7, 9]:
+        rows[index]["element_type"] = "heading"
+    foreign = chunk(1, [root], root, document=FOREIGN_DOC)
+    foreign["element_type"] = "heading"
+
+    class FixtureDB:
+        @asynccontextmanager
+        async def begin_nested(self):
+            yield
+
+        async def execute(self, query, parameters):
+            selected = execute_fixture_query(query, [*rows, foreign], DOCUMENTS, **parameters)
+            return SimpleNamespace(fetchall=lambda: selected)
+
+    def source(row):
+        return SourceChunk(row["id"], row["content"], .8, row["document_id"], "energy.pdf", row["page"],
+                           heading_path=tuple(row["heading_path"]))
+
+    expanded, _ = await expand_topic_context(
+        FixtureDB(), OWNER, [source(rows[0]), source(rows[2])],
+        question="With a neat diagram explain wind energy",
+    )
+    focused = [item for item in expanded if item.topic_context_kind == "focused_section"]
+    assert [(item.page, item.content) for item in focused] == [
+        (rows[index]["page"], rows[index]["content"]) for index in [1, 2, 3, 5, 6]
+    ]
+    assert all(item.document_id == DOC and item.topic_context_complete is False for item in focused)
+
+    # A foreign seed carries the matching path but must never anchor the
+    # focused SQL lookup, even if a caller supplied it directly.
+    parameters = {"seed_id": foreign["id"], "heading": root, "user_id": OWNER}
+    authorized = await FixtureDB().execute(_EXPLANATION_SECTION, {**parameters, "user_id": OTHER})
+    assert [row["id"] for row in authorized.fetchall()] == [foreign["id"]]
+    unauthorized = await FixtureDB().execute(_EXPLANATION_SECTION, parameters)
+    assert unauthorized.fetchall() == []
+
+
+@pytest.mark.asyncio
+async def test_broad_topic_keeps_late_child_beyond_four_pages_without_crossing_boundary():
+    root = "Wind Energy"
+    original = [
+        f"Wind turbine commissioning record {index} describes the rotor position, shaft alignment, measured torque, generator output, and controller response at the specified air speed. "
+        f"During this commissioning run {index}, the technician adjusts the blade pitch while comparing the mechanical power at the shaft with the electrical output measured at the generator. "
+        f"The measurements from run {index} are recorded under a stable wind load to show when the generator responds to the changing aerodynamic force."
+        for index in range(1, 12)
+    ]
+    late = "A vertical axis wind turbine turns about a vertical shaft and receives wind from different directions."
+    distractor = "Tidal generation uses seawater currents to produce electricity, unlike wind turbines powered by moving air."
+    rows = [
+        dict(chunk(0, [root], root), element_type="heading"),
+        *(chunk(i, [root, "Working"], paragraph) for i, paragraph in enumerate(original, 1)),
+        dict(chunk(12, [root, "Vertical Axis Wind Turbines (VAWT)"], "Vertical Axis Wind Turbines (VAWT)"), element_type="heading"),
+        chunk(13, [root, "Vertical Axis Wind Turbines (VAWT)"], late),
+        dict(chunk(14, ["Tidal Energy"], "Tidal Energy"), element_type="heading"),
+        chunk(15, ["Tidal Energy"], distractor),
+    ]
+    for row in rows:
+        row["page"] = 1 + row["chunk_index"] // 2
+
+    class FixtureDB:
+        @asynccontextmanager
+        async def begin_nested(self):
+            yield
+
+        async def execute(self, query, parameters):
+            records = execute_fixture_query(query, rows, DOCUMENTS, **parameters)
+            return SimpleNamespace(fetchall=lambda: records)
+
+    seed = SourceChunk(rows[1]["id"], rows[1]["content"], .9, DOC, "energy.pdf", rows[1]["page"],
+                       heading_path=tuple(rows[1]["heading_path"]))
+    recovered, _ = await expand_topic_context(FixtureDB(), OWNER, [seed], question="Explain wind energy")
+    passages = {item.content for item in recovered}
+    assert late in passages
+    assert sum(len(line.split()) for line in original if line in passages) > 700
+    assert distractor not in passages
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("layout", ["hierarchy", "direct", "flat"])
+async def test_counted_example_sql_recovers_three_supported_children_only_in_selected_scope(layout):
+    from generation.source_answers import assemble_source_answer
+    from generation.topic_context import expand_example_context
+
+    unselected, processing = [str(UUID(int=i)) for i in (5, 6)]
+    documents = [
+        *DOCUMENTS,
+        {"id": unselected, "user_id": OWNER, "name": "unselected.pdf", "status": "ready", "embedding_status": "ready"},
+        {"id": processing, "user_id": OWNER, "name": "processing.pdf", "status": "processing", "embedding_status": "processing"},
+    ]
+    parent = ["Renewable Energy", "Examples"]
+    by_topic = {
+        "Solar Energy": "Photovoltaic cells convert sunlight directly into electricity when light reaches a semiconductor.",
+        "Wind Energy": "Moving air spins a rotor connected to a generator, turning wind energy into electrical energy.",
+        "Tidal Energy": "Tidal currents turn a turbine in moving seawater, which drives a generator to produce electricity.",
+    }
+    rows = [dict(chunk(0, ["Renewable Energy"], "Renewable Energy"), element_type="heading")]
+    for i, (title, body) in enumerate(by_topic.items(), 1):
+        path = [*parent, title] if layout == "hierarchy" else (["Renewable Energy", title] if layout == "direct" else [title])
+        text = f"{title}\n\n{title} is a form of renewable energy. {body}" if layout == "flat" else body
+        rows.extend([
+            dict(chunk(i * 2 - 1, path, title), element_type="heading"),
+            chunk(i * 2, path, text),
+        ])
+    rows.extend([
+        chunk(7, ["Battery Storage"], "Battery Storage is not a form of renewable energy. It stores electricity from other sources."),
+        chunk(8, ["Diesel Generation"], "Unlike renewable energy sources, diesel generation relies on burning fuel."),
+    ])
+    if layout == "direct":
+        rows.extend([
+            dict(chunk(9, ["Renewable Energy", "Grid integration"], "Grid integration"), element_type="heading"),
+            chunk(10, ["Renewable Energy", "Grid integration"], "Power grids connect energy sources to consumers."),
+        ])
+    # Ready foreign, ready unselected and selected-but-processing passages
+    # have the same parent and therefore need explicit database scope guards.
+    forbidden = []
+    for i, doc in enumerate((FOREIGN_DOC, unselected, processing)):
+        forbidden.extend([
+            dict(chunk(30 + i * 2, [*parent, "Private Example"], "Private Example", document=doc), element_type="heading"),
+            chunk(31 + i * 2, [*parent, "Private Example"],
+                  "Private example with enough words to resemble a useful retrieved explanation.", document=doc),
+        ])
+
+    class FixtureDB:
+        @asynccontextmanager
+        async def begin_nested(self):
+            yield
+
+        async def execute(self, query, parameters):
+            records = execute_fixture_query(query, [*rows, *forbidden], documents, **parameters)
+            return SimpleNamespace(fetchall=lambda: records)
+
+    question = "Explain 3 examples of renewable energy"
+    first = rows[2]
+    seed = SourceChunk(first["id"], first["content"], .9, DOC, "energy.pdf", first["page"],
+                       heading_path=tuple(first["heading_path"]))
+    retrieved, meta = await expand_example_context(FixtureDB(), OWNER, question, [seed],
+                                                   document_ids=[DOC, FOREIGN_DOC, processing])
+    assert all(source.document_id == DOC for source in retrieved)
+    assert all(any(body in source.content for source in retrieved) for body in by_topic.values())
+    assert all(source.heading_path[-1] in by_topic or source.heading_path == ("Renewable Energy",) for source in retrieved)
+    groups = {source.topic_context_id for source in retrieved if source.topic_context_kind == "adaptive_topic"}
+    assert meta["supportedExampleClusters"] == len(groups) == 3
+    result = assemble_source_answer(question, retrieved, 5)
+    assert all(body in result.answer for body in by_topic.values())
+    assert "Private example" not in result.answer
 
 
 def test_retrieved_formula_recovers_named_subtopic_not_adjacent_topic():
