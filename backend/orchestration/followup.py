@@ -59,6 +59,13 @@ _REQUEST_WORDS = frozenset(
     "point points example examples type types kind kinds detail details more briefly other again "
     "definition working principle advantages disadvantages difference reason reasons happen mean".split(),
 )
+_STEP_REFERENCE = re.compile(
+    r"\b(?:(?:first|second|third|fourth|fifth|sixth|seventh|eighth|ninth|tenth|next|last|final|"
+    r"\d+(?:st|nd|rd|th))\s+steps?|step\s+\d+)\b"
+)
+_STEP_REQUEST_WORDS = _REQUEST_WORDS | frozenset(
+    "work works happened happens what how why when will should process sequence".split(),
+)
 
 #: Upper bound for the composed retrieval query, so a long previous turn cannot
 #: dominate retrieval or the embedding window.
@@ -101,6 +108,10 @@ def is_followup(question: str) -> bool:
         words = set(re.findall(r"[^\W\d_]\w*", subject))
         if _LEADING_REFERENCE.match(subject) or (short and words & _REFERENCE_WORDS):
             return True
+        if _STEP_REFERENCE.search(subject):
+            remainder = set(re.findall(r"[^\W\d_]\w*", _STEP_REFERENCE.sub("", subject)))
+            if remainder <= _STEP_REQUEST_WORDS:
+                return True
         if words - _REQUEST_WORDS:
             return False
     return short

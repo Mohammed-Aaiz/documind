@@ -325,13 +325,10 @@ def prepare_prompt(question: str, chunks: Sequence[Any], history: Sequence[dict]
     evidence_text: list[str] = []
     complete_text_sources: dict[str, int] = {}
     candidates = prioritize_question_parts(chunks, parts) if parts else list(chunks)
-    for candidate_index, chunk in enumerate(candidates):
+    def evidence_label(chunk, index):
         original_content = str(getattr(chunk, "content", "") or "").strip()
-        content = original_content
-        graph_quote = str(getattr(chunk, "knowledge_graph_quote", "") or "")
-        index = len(blocks) + 1
         label = {"source": index, "document": str(getattr(chunk, "document_name", ""))[:100],
-                 "page": getattr(chunk, "page", None), "text": content}
+                 "page": getattr(chunk, "page", None), "text": original_content}
         if multi_document:
             label["documentId"] = str(getattr(chunk, "document_id", ""))
         heading_path = getattr(chunk, "heading_path", None)
@@ -357,6 +354,13 @@ def prepare_prompt(question: str, chunks: Sequence[Any], history: Sequence[dict]
             label["entityRelationPath"] = str(graph_path)[:500]
             label["entityRelationHops"] = getattr(chunk, "knowledge_graph_hops", None)
             label["supportingRelationQuote"] = str(graph_quote or "")[:1200]
+        return label
+
+    for candidate_index, chunk in enumerate(candidates):
+        index = len(blocks) + 1
+        label = evidence_label(chunk, index)
+        original_content = content = label["text"]
+        graph_quote = str(getattr(chunk, "knowledge_graph_quote", "") or "")
         # Repeated exact passages share the prompt text while keeping separate
         # numbered sources and their original independently verifiable excerpts.
         shared_source = complete_text_sources.get(original_content)
@@ -371,10 +375,13 @@ def prepare_prompt(question: str, chunks: Sequence[Any], history: Sequence[dict]
         if not blocks and len(parts) < 2 and 0 < extra <= max_tokens - 64:
             max_tokens -= extra
             remaining += extra
-        reserve = min(max(0, remaining - 80), 150 * min(
-            max(0, len(parts) - len(blocks) - 1),
-            len(candidates) - candidate_index - 1,
-        ))
+        outstanding_parts = max(0, len(parts) - len(blocks) - 1)
+        following = candidates[candidate_index + 1:candidate_index + 1 + outstanding_parts]
+        reserve = sum(
+            min(150, estimated_tokens(json.dumps(evidence_label(candidate, following_index), ensure_ascii=False)))
+            for following_index, candidate in enumerate(following, index + 1)
+        )
+        reserve = min(max(0, remaining - 80), reserve)
         allowance = remaining - reserve
         if estimated_tokens(line) > allowance:
             if shared_source is not None:

@@ -24,7 +24,7 @@ _CONTEXT_END = re.compile(r"\b(?:(?:are|is|were|was)\s+)?(?:there|shown|visible|
 _NUMERIC = r"[+−-]?\d+(?:,\d{3})*(?:\.\d+)?"
 _UNIT = r"(?:pcs?\.?|pieces?|units?|items?|packs?|boxes?|bottles?|sets?|kg|mg|g|mL|L|cm|mm|m|%)"
 _VALUE = re.compile(rf"^({_NUMERIC})(?:\s*({_UNIT}))?$", re.I)
-_TEXT_VALUE = re.compile(rf"(?<![\w.]){_NUMERIC}(?![\w.])")
+_TEXT_VALUE = re.compile(rf"(?<![\w.]){_NUMERIC}(?!\w|[.,]\d)")
 _TRAILING = re.compile(rf"^(.+?[\s:|·])({_NUMERIC})(\s*{_UNIT})?$", re.I)
 _LEADING = re.compile(rf"^({_NUMERIC})\s+([A-Za-z][^\d]{{1,90}})[.!]?$", re.I)
 _LABEL_EXCLUDE = re.compile(r"\b(?:serial|part\s*(?:no|number)|model|sku|price|cost|date|phone|figure|page|chart|table|diagram)\b", re.I)
@@ -165,9 +165,17 @@ async def _image_regions(db, owner: UUID, selected: list[UUID] | None, request: 
     return regions
 
 
+def is_image_evidence(chunk) -> bool:
+    """Standalone image OCR may also appear in ordinary semantic retrieval."""
+    extension = Path(chunk.document_name).suffix.lower().lstrip(".")
+    return extension in _IMAGE_TYPES or getattr(chunk, "evidence_kind", "") == "visual_patch"
+
+
 def has_text_quantity(chunks: Sequence, request: QuantityRequest) -> bool:
     """Preserve ordinary text answers when requested items have nearby values."""
     remaining = set(request.targets)
+    if not remaining:
+        return False
     for chunk in list(chunks)[:64]:
         for line in re.split(r"\n|(?<=[.!?])\s+", str(chunk.content)[:8000]):
             if not _TEXT_VALUE.search(line):
@@ -220,10 +228,18 @@ def _table_rows(lines: Sequence[Sequence[OcrCell]]) -> list[QuantityRow] | None:
         values = [column for column, cell in enumerate(headers) if _QUANTITY_HEADER.fullmatch(cell.text)]
         if len(labels) != 1 or len(values) != 1:
             continue
-        unit = _QUANTITY_HEADER.fullmatch(headers[values[0]].text).group(1)
+        quantity_column = values[0]
+        quantity_header = headers[quantity_column]
+        unit = _QUANTITY_HEADER.fullmatch(quantity_header.text).group(1)
         # A short right-aligned numeric cell can start well after the header;
         # split columns by their header centers, not exact text positions.
         anchors = [(cell.x0 + cell.x1) / 2 for cell in headers]
+        anchor = anchors[quantity_column]
+        padding = max(.06, quantity_header.x1 - quantity_header.x0)
+        lower = ((anchors[quantity_column - 1] + anchor) / 2 if quantity_column else
+                 max(quantity_header.x0 - padding, anchor - (anchors[1] - anchor) / 2))
+        upper = ((anchor + anchors[quantity_column + 1]) / 2 if quantity_column + 1 < len(anchors) else
+                 min(quantity_header.x1 + padding, anchor + (anchor - anchors[quantity_column - 1]) / 2))
         result = []
         for line in lines[index + 1:]:
             if any(_QUANTITY_HEADER.fullmatch(cell.text) for cell in line):
@@ -232,9 +248,13 @@ def _table_rows(lines: Sequence[Sequence[OcrCell]]) -> list[QuantityRow] | None:
             for cell in line:
                 center = (cell.x0 + cell.x1) / 2
                 column = min(range(len(anchors)), key=lambda col: abs(anchors[col] - center))
+                if column == quantity_column and not lower <= center <= upper:
+                    # OCR may omit an outer header. A distant cell beyond the
+                    # inferred quantity column remains unassigned.
+                    continue
                 columns[column].append(cell.text)
             label = " ".join(columns[labels[0]])
-            value = " ".join(columns[values[0]])
+            value = " ".join(columns[quantity_column])
             number = _VALUE.fullmatch(value)
             if label and number and not _LABEL_EXCLUDE.search(label):
                 if unit and number.group(2) is None:

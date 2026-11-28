@@ -159,25 +159,26 @@ WITH scoped AS (
    AND child !~ '[.!?]$'
    AND child !~ '^(definitions?|introductions?|overview|working|principles?|mechanisms?|characteristics|features|advantages|disadvantages|benefits|limitations|applications|history|background|conclusions?|summary|references|factors)(\M|$)'
    AND child NOT IN ('examples','types','kinds','forms','categories')
+), running_bytes AS (
+ SELECT *, sum(octet_length(content)) OVER (PARTITION BY document_id,branch_path
+        ORDER BY chunk_index,id) AS used_bytes
+ FROM eligible
+), bounded AS (
+ SELECT * FROM running_bytes WHERE used_bytes<=:per_cluster_bytes
 ), branch_options AS (
  SELECT document_id,branch_path,child,MIN(priority) AS priority,MIN(chunk_index) AS first_index
- FROM eligible GROUP BY document_id,branch_path,child
- HAVING bool_or(element_type IS DISTINCT FROM 'heading' OR cardinality(labels)>depth)
+ FROM bounded GROUP BY document_id,branch_path,child
+ HAVING bool_or(element_type IS DISTINCT FROM 'heading' AND btrim(content)<>'')
 ), deduplicated AS (
  SELECT DISTINCT ON(child) * FROM branch_options ORDER BY child,priority,document_id,first_index
 ), chosen AS (
  SELECT * FROM deduplicated ORDER BY priority,document_id,first_index,child LIMIT :cluster_limit
-), bounded AS (
- SELECT source.id::text,source.document_id::text,source.document_name,source.chunk_index,source.content,
-        source.page,source.heading_path,source.section,source.element_type,source.token_count,source.chunker_version,
-        c.document_id::text || ':' || c.first_index::text || ':' || 'example' AS group_id,
-        c.priority,c.first_index,
-        sum(octet_length(source.content)) OVER (PARTITION BY c.document_id,c.branch_path
-            ORDER BY source.chunk_index,source.id) AS used_bytes
- FROM chosen c JOIN eligible source ON source.document_id=c.document_id AND source.branch_path=c.branch_path
 )
-SELECT * FROM bounded WHERE used_bytes<=:per_cluster_bytes
-ORDER BY priority,document_id,first_index,chunk_index,id
+SELECT source.id::text,source.document_id::text,source.document_name,source.chunk_index,source.content,
+       source.page,source.heading_path,source.section,source.element_type,source.token_count,source.chunker_version,
+       c.document_id::text || ':' || c.first_index::text || ':' || 'example' AS group_id
+FROM chosen c JOIN bounded source ON source.document_id=c.document_id AND source.branch_path=c.branch_path
+ORDER BY c.priority,c.document_id,c.first_index,source.chunk_index,source.id
 """)
 
 
@@ -187,7 +188,7 @@ def _explanation_rows(rows: Sequence[Any], subject: str) -> list[dict]:
     for row in rows:
         item = dict(row._mapping) if hasattr(row, "_mapping") else dict(row)
         pages.setdefault(item["page"], []).append(item)
-    terms = _normalized_terms(subject) - _BROAD_TOPIC_TERMS
+    subject_pattern = re.compile(rf"(?<!\w){re.escape(subject)}(?!\w)")
     aliases: set[str] = set()
     recovered: list[dict] = []
     section_roots: set[str] = {subject}
@@ -199,10 +200,8 @@ def _explanation_rows(rows: Sequence[Any], subject: str) -> list[dict]:
                   for line in [_heading_subject(item["content"])]
                   if 1 <= len(line.split()) <= 24 and not line.startswith(("[date]", "module "))]
         # Matching paths preserve continuity on text-only continuation pages.
-        # A separately extracted subtype can also establish its own root when
-        # the page has a named heading tied to a distinctive term or alias.
-        label_terms = {label: _normalized_terms(label) for label in labels}
-        matching = [label for label, words in label_terms.items() if (terms <= words or aliases & words)
+        # A shared word (e.g. solar) cannot establish a new root (e.g. panel maintenance).
+        matching = [label for label in labels if (subject_pattern.search(label) or aliases & _normalized_terms(label))
                     and not re.search(r"[,;]|\b(?:and|or|versus|compared to|unlike)\b", label)]
         path_match = any(
             _heading_subject(label) in section_roots
@@ -226,13 +225,11 @@ def _explanation_rows(rows: Sequence[Any], subject: str) -> list[dict]:
                 # too. An incidental mention in its body cannot reopen it.
                 return recovered
             recovered.append(item)
-        for item in items:
-            # Only adopt explicitly parenthesized abbreviations from a named
-            # heading where this page actually introduces the requested topic.
-            body = item["content"]
-            if item["element_type"] == "heading" and _heading_subject(body) in matching:
-                aliases.update(re.findall(r"\(([A-Z][A-Z0-9]{1,8})\)", body))
-        aliases = {alias.casefold() for alias in aliases}
+            # Only adopt documented aliases from headings in the current topic.
+            if item["element_type"] == "heading" and (
+                title in section_roots or any(_heading_subject(label) in section_roots for label in path)
+            ):
+                aliases.update(alias.casefold() for alias in re.findall(r"\(([A-Z][A-Z0-9]{1,8})\)", body))
     return recovered
 
 

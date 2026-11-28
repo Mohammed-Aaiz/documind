@@ -35,6 +35,7 @@ Reported afterwards, credential-free, is the DSN the tests should be given::
 
 from __future__ import annotations
 
+import ipaddress
 import os
 import shutil
 import subprocess
@@ -91,6 +92,7 @@ def _run(
     env: dict | None = None,
     check: bool = True,
     detach_output: bool = False,
+    input_text: str | None = None,
 ) -> subprocess.CompletedProcess:
     """Run one helper binary.
 
@@ -112,7 +114,8 @@ def _run(
             env=env,
         )
     else:
-        result = subprocess.run(argv, capture_output=True, text=True, env=env)
+        result = subprocess.run(argv, capture_output=True, encoding="utf-8", errors="replace",
+                                env=env, input=input_text)
     if check and result.returncode != 0:
         raise SystemExit(
             f"{Path(argv[0]).name} exited {result.returncode}: "
@@ -121,42 +124,92 @@ def _run(
     return result
 
 
-def _psql(database: str, sql: str, *, dsn: str, user: str, password: str) -> str:
-    """Run one statement as ``user`` against ``database``.
+def _local_host(host: str) -> str:
+    if host in ("", "localhost"):
+        return "127.0.0.1"
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        address = None
+    if address is None or not address.is_loopback:
+        raise SystemExit("The provisioning database must use a loopback address.")
+    return str(address)
 
-    The password travels through ``PGPASSWORD``, never argv; ``-X`` disables a
-    stray ``.psqlrc`` and ``-v ON_ERROR_STOP=1`` stops after the first error so
-    a partial multi-statement run cannot be mistaken for success.
-    """
-    env = dict(os.environ)
-    env["PGPASSWORD"] = password
-    host, port, _ = database_identity(dsn)
+
+def _sql_literal(value: str) -> str:
+    return "E'" + value.replace("\\", "\\\\").replace("'", "''") + "'"
+
+
+def _sql_identifier(value: str) -> str:
+    return '"' + value.replace('"', '""') + '"'
+
+
+def _psql(database: str, sql: str, *, host: str, port: int, user: str,
+          password: str, cluster_dir: Path) -> str:
+    """Attest the exact PostgreSQL endpoint in the same session as the SQL."""
+    env = {key: value for key, value in os.environ.items() if not key.upper().startswith("PG")}
+    env.update(PGPASSWORD=password, PGHOSTADDR=host, PGCLIENTENCODING="UTF8", PGCONNECT_TIMEOUT="5")
+    # Test the directory on the server that will run the operation. Local
+    # pg_ctl status alone cannot distinguish two clusters on different ports.
+    expected_directory = _sql_literal(cluster_dir.as_posix())
+    script = (
+        "SELECT pg_catalog.replace(pg_catalog.current_setting('data_directory'), chr(92), '/') = "
+        f"{expected_directory} AND pg_catalog.inet_server_addr() = {_sql_literal(host)}::inet "
+        f"AND pg_catalog.inet_server_port() = {port} AS documind_local_cluster\n"
+        "\\gset\n"
+        "\\if :documind_local_cluster\n"
+        f"{sql};\n"
+        "\\else\n"
+        "\\echo DOCUMIND_WRONG_CLUSTER\n"
+        "\\endif\n"
+    )
     result = _run(
         [
             _pg_binary("psql"),
-            "-X",
+            "-X", "-q", "-t", "-A", "-w",
             "-v", "ON_ERROR_STOP=1",
             "-h", host,
-            "-p", str(port or 5432),
+            "-p", str(port),
             "-U", user,
             "-d", database,
-            "-tAc", sql,
+            "-f", "-",
         ],
-        env=env,
+        env=env, check=False, input_text=script,
     )
-    return result.stdout.strip()
+    output = result.stdout.strip()
+    if output == "DOCUMIND_WRONG_CLUSTER":
+        raise SystemExit("Provisioning refused: PostgreSQL does not match the project-local cluster.")
+    if result.returncode != 0:
+        # psql can include the failed statement in its diagnostic output.
+        raise SystemExit(f"Provisioning SQL failed (psql exit {result.returncode}).")
+    return output
 
 
 def main() -> int:
     dsn = application_database_url()
     parts = urlsplit(dsn)
-    host = parts.hostname or "127.0.0.1"
-    port = parts.port or 5432
+    configured_host, configured_port, application_db = database_identity(dsn)
+    host = _local_host(configured_host)
+    port = 5432 if configured_port is None else configured_port
     user = unquote(parts.username or "")
     password = unquote(parts.password or "")
-    application_db = database_identity(dsn)[2]
     if not (user and password and application_db):
         raise SystemExit("DATABASE_URL must name a user, a password and a database.")
+    if port < 1 or any(character in value for character in "\r\n\x00" for value in (user, password, application_db)):
+        raise SystemExit("DATABASE_URL contains an invalid port or connection value.")
+    if user == EVAL_ROLE or application_db in {EVAL_DATABASE, "postgres", "template0", "template1"}:
+        raise SystemExit("The application role and database must be separate from evaluation and maintenance.")
+    cluster_dir = CLUSTER_DIR.resolve()
+    if cluster_dir != CLUSTER_DIR.parent.resolve() / CLUSTER_DIR.name:
+        raise SystemExit("The PostgreSQL data directory must remain inside the project.")
+
+    def provision(database: str, sql: str) -> str:
+        return _psql(database, sql, host=host, port=port, user=user, password=password, cluster_dir=cluster_dir)
+
+    app_literal = _sql_literal(application_db)
+    app_identifier = _sql_identifier(application_db)
+    user_identifier = _sql_identifier(user)
+    eval_identifier = _sql_identifier(EVAL_ROLE)
 
     print(f"Cluster directory : {CLUSTER_DIR}")
     print(f"Application DB    : {display_dsn(dsn)} (role {user})")
@@ -165,8 +218,8 @@ def main() -> int:
     # ------------------------------------------------------------------
     # 1. initdb
     # ------------------------------------------------------------------
-    if not (CLUSTER_DIR / "PG_VERSION").is_file():
-        CLUSTER_DIR.mkdir(parents=True, exist_ok=True)
+    if not (cluster_dir / "PG_VERSION").is_file():
+        cluster_dir.mkdir(parents=True, exist_ok=True)
         with tempfile.NamedTemporaryFile("w", delete=False, encoding="utf-8") as handle:
             handle.write(password)
             pwfile = handle.name
@@ -174,7 +227,7 @@ def main() -> int:
             _run(
                 [
                     _pg_binary("initdb"),
-                    "-D", str(CLUSTER_DIR),
+                    "-D", str(cluster_dir),
                     "-U", user,
                     "--pwfile", pwfile,
                     "--auth=scram-sha-256",
@@ -192,14 +245,14 @@ def main() -> int:
     # 2. start
     # ------------------------------------------------------------------
     status = _run(
-        [_pg_binary("pg_ctl"), "-D", str(CLUSTER_DIR), "status"], check=False
+        [_pg_binary("pg_ctl"), "-D", str(cluster_dir), "status"], check=False
     )
     if status.returncode != 0:
         _run(
             [
                 _pg_binary("pg_ctl"),
-                "-D", str(CLUSTER_DIR),
-                "-l", str(CLUSTER_DIR / "server.log"),
+                "-D", str(cluster_dir),
+                "-l", str(cluster_dir / "server.log"),
                 "-o", f"-p {port} -c listen_addresses={host}",
                 "-w",
                 "start",
@@ -215,47 +268,31 @@ def main() -> int:
     # ------------------------------------------------------------------
     # 3. roles and databases
     # ------------------------------------------------------------------
-    existing_role = _psql(
+    existing_role = provision(
         maintenance,
-        f"SELECT count(*) FROM pg_roles WHERE rolname = '{EVAL_ROLE}'",
-        dsn=dsn, user=user, password=password,
+        f"SELECT count(*) FROM pg_catalog.pg_roles WHERE rolname = {_sql_literal(EVAL_ROLE)}",
     )
-    if existing_role == "1":
-        _psql(
-            maintenance,
-            f"ALTER ROLE {EVAL_ROLE} WITH LOGIN CREATEDB NOSUPERUSER NOCREATEROLE "
-            f"PASSWORD '{password}'",
-            dsn=dsn, user=user, password=password,
-        )
-    else:
-        _psql(
-            maintenance,
-            f"CREATE ROLE {EVAL_ROLE} WITH LOGIN CREATEDB NOSUPERUSER NOCREATEROLE "
-            f"PASSWORD '{password}'",
-            dsn=dsn, user=user, password=password,
-        )
+    verb = "ALTER" if existing_role == "1" else "CREATE"
+    provision(maintenance, f"{verb} ROLE {eval_identifier} WITH LOGIN CREATEDB NOSUPERUSER NOCREATEROLE "
+              f"PASSWORD {_sql_literal(password)}")
     print(f"Role {EVAL_ROLE}: LOGIN, CREATEDB, NOSUPERUSER, NOCREATEROLE.")
 
-    if _psql(maintenance, f"SELECT count(*) FROM pg_database WHERE datname = '{application_db}'",
-             dsn=dsn, user=user, password=password) == "0":
-        _psql(maintenance, f'CREATE DATABASE "{application_db}" OWNER "{user}"',
-              dsn=dsn, user=user, password=password)
+    if provision(maintenance, f"SELECT count(*) FROM pg_catalog.pg_database WHERE datname = {app_literal}") == "0":
+        provision(maintenance, f"CREATE DATABASE {app_identifier} OWNER {user_identifier}")
         print(f"Created application database {application_db!r}.")
 
     # ``CREATE EXTENSION vector`` needs superuser, and the evaluation role is not
     # one.  Installing it in ``template1`` means every database created from it
     # already has pgvector, so the fixture's migrations only see an extension
     # that exists and never need superuser themselves.
-    _psql(
+    provision(
         "template1",
         "CREATE EXTENSION IF NOT EXISTS vector",
-        dsn=dsn, user=user, password=password,
     )
     print("pgvector installed in template1 (inherited by disposable databases).")
 
     # The disposable database is created by the run that uses it; only report it.
-    if _psql(maintenance, f"SELECT count(*) FROM pg_database WHERE datname = '{EVAL_DATABASE}'",
-             dsn=dsn, user=user, password=password) == "1":
+    if provision(maintenance, f"SELECT count(*) FROM pg_catalog.pg_database WHERE datname = {_sql_literal(EVAL_DATABASE)}") == "1":
         print(f"Disposable database {EVAL_DATABASE!r} already exists (left untouched).")
 
     # ------------------------------------------------------------------
@@ -265,21 +302,18 @@ def main() -> int:
     # session on the application database.  Revoking it here — and from the
     # evaluation role explicitly — is the enforceable part of the authority:
     # the guard later *checks* this with has_database_privilege().
-    _psql(
+    provision(
         maintenance,
-        f'REVOKE CONNECT ON DATABASE "{application_db}" FROM PUBLIC',
-        dsn=dsn, user=user, password=password,
+        f"REVOKE CONNECT ON DATABASE {app_identifier} FROM PUBLIC",
     )
-    _psql(
+    provision(
         maintenance,
-        f'REVOKE CONNECT ON DATABASE "{application_db}" FROM {EVAL_ROLE}',
-        dsn=dsn, user=user, password=password,
+        f"REVOKE CONNECT ON DATABASE {app_identifier} FROM {eval_identifier}",
     )
     # The application role is a superuser here, so its own access is unaffected.
-    _psql(
+    provision(
         maintenance,
-        f'GRANT CONNECT ON DATABASE "{application_db}" TO "{user}"',
-        dsn=dsn, user=user, password=password,
+        f"GRANT CONNECT ON DATABASE {app_identifier} TO {user_identifier}",
     )
     print(f"Revoked CONNECT on {application_db!r} from PUBLIC and {EVAL_ROLE}.")
 

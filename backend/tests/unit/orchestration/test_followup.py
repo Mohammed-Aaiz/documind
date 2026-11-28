@@ -37,6 +37,15 @@ class TestIsFollowup:
 
 
 class TestResolveFollowup:
+    def test_ordinal_step_keeps_previous_procedure_but_named_subject_stands_alone(self):
+        previous = [{"role": "user", "content": "Explain the water purification procedure."}]
+        assert resolve_followup("How does the second step work?", previous) == (
+            "Explain the water purification procedure. How does the second step work?", True
+        )
+        assert resolve_followup("How does the generator work?", previous) == (
+            "How does the generator work?", False
+        )
+
     def test_referential_object_keeps_the_previous_topic(self):
         assert resolve_followup("What causes this?", HISTORY) == (
             "What is the lidar calibration interval? What causes this?", True

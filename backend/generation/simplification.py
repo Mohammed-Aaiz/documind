@@ -16,6 +16,11 @@ _ACRONYM = re.compile(r"\b[A-Z][A-Z0-9]{1,}\b")
 _SYMBOLIC = re.compile(r"→|⇒|←|->|<-|[=|∝×÷±≤≥]|```|\b(?:https?://|www\.)")
 _MARKUP = re.compile(r"\[|\]|`|<|>|\*|^\s*[-#]\s", re.M)
 _CONVERSION = re.compile(r"\bconverts\s+([^.!?]+?)\s+into\s+([^.!?]+)")
+_DIRECTED_VERB = re.compile(
+    r"\b(?:feeds?|drives?|powers?|suppl(?:y|ies)|controls?|causes?|transfers?|"
+    r"push(?:es)?|pulls?|heats?|cools?|enters?|leaves?|supports?|discharges?|"
+    r"leads?\s+to|flows?\s+into|passes?\s+through)\b"
+)
 _QUANTITY = re.compile(
     r"(?<![\w.])(?P<value>[+−-]?(?:\d+(?:[.,]\d+)*|\.\d+))"
     r"(?:\s*(?P<unit>%|°\s*[CFK]?|degrees?\s+(?:Celsius|Fahrenheit|Kelvin)\b|"
@@ -83,7 +88,7 @@ def simplification_messages(
             "Keep each selected definition, working step and subtype. "
             "Write short, direct sentences in everyday English. Replace difficult phrasing where you can. "
             "For example, 'The rotor commences rotation' can become 'The rotor starts to spin.' "
-            "Keep technical names, step numbers, values, units, negation, conditions and the direction of processes. "
+            "Keep technical names, step numbers, values, units, negation, conditions and who or what performs each action. "
             "Keep technical qualifiers such as non-condensing exactly if they are present. "
             "Use the question to resolve references. Preserve the depth of the selected passages and keep "
             "the combined length near targetWords when possible. Never add facts, new examples, citations, "
@@ -126,10 +131,13 @@ def _normalized(text: str) -> str:
     return text
 
 
+def _word_sequence(text: str) -> list[str]:
+    tokens = (token.rstrip(".?!") for token in content_tokens(_normalized(text)))
+    return [token[:-1] if len(token) > 4 and token.endswith("s") else token for token in tokens]
+
+
 def _words(text: str) -> set[str]:
-    text = _normalized(text)
-    tokens = {token.rstrip(".?!") for token in content_tokens(text)}
-    return {token[:-1] if len(token) > 4 and token.endswith("s") else token for token in tokens}
+    return set(_word_sequence(text))
 
 
 def _conversion_supported(source: str, rewrite: str) -> bool:
@@ -147,6 +155,36 @@ def _conversion_supported(source: str, rewrite: str) -> bool:
     return True
 
 
+def _directed_relationships_supported(source: str, rewrite: str) -> bool:
+    def relationships(text: str) -> list[tuple[str, set[str], set[str]]]:
+        roles = []
+        for clause in re.split(r"[.!?;]|,\s*(?:and|but|while)\s+", _normalized(text)):
+            for verb in _DIRECTED_VERB.finditer(clause):
+                left, right = _words(clause[:verb.start()]), _words(clause[verb.end():])
+                if left and right:
+                    action = re.sub(r"ies\b", "y", verb.group())
+                    action = re.sub(r"([sh])es\b", r"\1", action)
+                    roles.append((re.sub(r"s\b", "", action), left, right))
+        return roles
+
+    originals = relationships(source)
+    if not originals:
+        # A bag of words alone cannot establish that a rearrangement retains
+        # roles when the predicate is outside our recognized patterns.
+        original_words, candidate_words = _word_sequence(source), _word_sequence(rewrite)
+        return original_words == candidate_words or Counter(original_words) != Counter(candidate_words)
+    candidates = relationships(rewrite)
+    return len(originals) == len(candidates) and all(
+        candidate_action == original_action
+        and candidate_left & (original_left - original_right or original_left)
+        and candidate_right & (original_right - original_left or original_right)
+        and not (candidate_left & (original_right - original_left)
+                 and candidate_right & (original_left - original_right))
+        for (original_action, original_left, original_right), (candidate_action, candidate_left, candidate_right)
+        in zip(originals, candidates)
+    )
+
+
 def _supported(source: str, rewrite: str) -> bool:
     if (not rewrite or _MARKUP.search(rewrite) or _SYMBOLIC.search(rewrite)
             or len(rewrite.split()) > max(12, len(source.split()) * 2)):
@@ -155,7 +193,8 @@ def _supported(source: str, rewrite: str) -> bool:
             or _SPELLED_QUANTITY.findall(source.lower()) != _SPELLED_QUANTITY.findall(rewrite.lower())
             or _qualifiers(source) != _qualifiers(rewrite)
             or set(_ACRONYM.findall(source)) != set(_ACRONYM.findall(rewrite))
-            or not _conversion_supported(source, rewrite)):
+            or not _conversion_supported(source, rewrite)
+            or not _directed_relationships_supported(source, rewrite)):
         return False
     source_words = _words(source)
     overlap = source_words & _words(rewrite)

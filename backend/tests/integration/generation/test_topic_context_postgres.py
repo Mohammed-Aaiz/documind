@@ -21,7 +21,7 @@ from sqlalchemy.dialects import postgresql
 
 from chat.rag import SourceChunk
 from generation.topic_context import (
-    _EXPLANATION_SECTION, _TOPICS, assemble_topic_context, expand_topic_context,
+    _EXAMPLE_SECTIONS, _EXPLANATION_SECTION, _TOPICS, assemble_topic_context, expand_topic_context,
     select_topic_heading_path, select_topic_window_subject,
 )
 
@@ -315,6 +315,54 @@ async def test_counted_example_sql_recovers_three_supported_children_only_in_sel
     result = assemble_source_answer(question, retrieved, 5)
     assert all(body in result.answer for body in by_topic.values())
     assert "Private example" not in result.answer
+
+
+def test_counted_example_chooses_a_branch_with_body_evidence_inside_the_budget():
+    solar = ["Renewable Energy", "Examples", "Solar Energy"]
+    wind = ["Renewable Energy", "Examples", "Wind Energy"]
+    body = "A wind turbine uses moving air to turn a generator."
+    rows = [
+        dict(chunk(0, solar, "Solar Energy"), element_type="heading"),
+        chunk(1, solar, "Photovoltaic cells convert light to electricity. " * 5),
+        dict(chunk(2, wind, "Wind Energy"), element_type="heading"),
+        chunk(3, wind, body),
+    ]
+
+    retrieved = execute_fixture_query(
+        _EXAMPLE_SECTIONS, rows, DOCUMENTS, subject="renewable energy", user_id=OWNER,
+        cluster_limit=1, membership_pattern="^$", document_ids=json.dumps([DOC]), per_cluster_bytes=80,
+    )
+
+    assert [row["content"] for row in retrieved] == ["Wind Energy", body]
+
+
+@pytest.mark.asyncio
+async def test_shared_word_in_a_standalone_heading_does_not_extend_the_focused_topic():
+    solar, maintenance = ["Solar Energy"], ["Solar Panel Maintenance"]
+    body = "Solar energy harnesses radiant light and heat from the sun."
+    rows = [
+        dict(chunk(0, solar, "Solar Energy"), element_type="heading"),
+        chunk(1, solar, body),
+        dict(chunk(2, maintenance, "Solar Panel Maintenance"), element_type="heading"),
+        chunk(3, maintenance, "Once a month, inspect fasteners for corrosion."),
+    ]
+    rows[0]["page"] = rows[1]["page"] = 1
+    rows[2]["page"] = rows[3]["page"] = 2
+
+    class FixtureDB:
+        @asynccontextmanager
+        async def begin_nested(self):
+            yield
+
+        async def execute(self, query, parameters):
+            selected = execute_fixture_query(query, rows, DOCUMENTS, **parameters)
+            return SimpleNamespace(fetchall=lambda: selected)
+
+    seed = SourceChunk(rows[1]["id"], body, .9, DOC, "energy.pdf", 1, heading_path=tuple(solar))
+    expanded, _ = await expand_topic_context(FixtureDB(), OWNER, [seed], question="Explain solar energy")
+
+    focused = [item for item in expanded if item.topic_context_kind == "focused_section"]
+    assert [item.content for item in focused] == ["Solar Energy", body]
 
 
 def test_retrieved_formula_recovers_named_subtopic_not_adjacent_topic():

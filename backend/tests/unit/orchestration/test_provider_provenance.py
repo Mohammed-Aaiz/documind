@@ -1,4 +1,5 @@
 """The saved chat must identify the provider that actually supplied its draft."""
+import json
 from types import SimpleNamespace
 from uuid import uuid4
 
@@ -13,7 +14,6 @@ from generation.service import RetrievedEvidence
 from orchestration import service
 from reliability import routes as reliability_routes
 from tests.fixtures.source_answer_evidence import sufficient_sources
-from generation.source_answers import assemble_source_answer
 
 
 @pytest.mark.asyncio
@@ -38,8 +38,7 @@ async def test_groq_provider_and_evidence_provenance_are_reported_and_persisted(
         for source in sources:
             source.evidence_kind = "visual_patch"
             source.spatial_regions = [{"id": "crop1", "bbox": [.1, .2, .7, .8], "visual_embedding": True}]
-    draft = assemble_source_answer("What is the Kestrel platform?", sources, 5).answer
-    assert draft
+    simplified_text = "The Kestrel platform carries out autonomous survey missions in uneven terrain."
 
     async def retrieve(_db, owner, _query, **kwargs):
         assert owner == str(user.id)
@@ -49,7 +48,11 @@ async def test_groq_provider_and_evidence_provenance_are_reported_and_persisted(
             knowledge_graph_status="empty",
         )
 
-    async def groq_stream(_messages, **_kwargs):
+    async def groq_stream(messages, **kwargs):
+        assert kwargs["json_mode"] is True
+        units = json.loads(messages[-1]["content"])["passages"]
+        unit, = [unit for unit in units if unit["editable"] and unit["text"] == text]
+        draft = json.dumps({str(unit["id"]): simplified_text})
         yield ProviderDelta(text=draft, model="hosted-model", provider="groq", fallback_used=False)
         yield ProviderDelta(done=True, model="hosted-model", provider="groq", fallback_used=False, finish_reason="stop")
 
@@ -68,9 +71,10 @@ async def test_groq_provider_and_evidence_provenance_are_reported_and_persisted(
     assert final.model == "hosted-model"
     assert final.hosted is True
     assert final.abstained is False
+    assert simplified_text in final.answer
     assert not any("replacement draft" in warning for warning in final.warnings)
     deltas = [event["data"] for event in events if event["event"] == "delta"]
-    assert deltas == [{"text": draft, "provisional": False}]
+    assert deltas == [{"text": final.answer, "provisional": False}]
 
     saved = (await db_session.execute(select(ChatMessage).where(
         ChatMessage.session_id == session.id, ChatMessage.sender == "oracle",

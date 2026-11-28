@@ -262,7 +262,7 @@ async def stream_with_memory(db: Any, *, user_id: str, session_id: str, question
     from generation.service import retrieve_evidence, verified_supported_claims
     from generation.diagnostic_capture import enabled, record, sources as diagnostic_sources
     from generation.visual_quantities import (
-        has_text_quantity, quantity_request, resolve_visual_quantity, unavailable_visual_quantity,
+        has_text_quantity, is_image_evidence, quantity_request, resolve_visual_quantity, unavailable_visual_quantity,
     )
 
     if answer_mode not in ("original", "simple"):
@@ -294,13 +294,12 @@ async def stream_with_memory(db: Any, *, user_id: str, session_id: str, question
         "workspace": workspace, "provisional": True}}
     retrieval_started = time.perf_counter()
     visual_answer = None
-    if visual_request is not None:
+    if visual_request is not None and visual_request.explicit:
         try:
             async with db.begin_nested():
                 visual_answer = await resolve_visual_quantity(db, user_id, document_ids, settings, visual_request)
         except DBAPIError:
-            if visual_request.explicit:
-                visual_answer = unavailable_visual_quantity("unavailable")
+            visual_answer = unavailable_visual_quantity("unavailable")
     if visual_answer is None:
         chunks = await retrieve_evidence(db, user_id, query, top_k=top_k,
                                         answer_format=fmt if workspace == "student" else AnswerFormat.FIFTEEN,
@@ -309,14 +308,20 @@ async def stream_with_memory(db: Any, *, user_id: str, session_id: str, question
         graph_rag_status = getattr(chunks, "knowledge_graph_status", "not_reported")
         routing = getattr(chunks, "routing", {})
         spatial_status = getattr(chunks, "spatial_status", "not_reported")
-        if visual_request and visual_request.targets and document_ids and not has_text_quantity(chunks, visual_request):
-            try:
-                async with db.begin_nested():
-                    visual_answer = await resolve_visual_quantity(
-                        db, user_id, document_ids, settings, visual_request, pdf_fallback=True,
-                    )
-            except DBAPIError:
-                pass
+        if visual_request:
+            text_chunks = [chunk for chunk in chunks if not is_image_evidence(chunk)]
+            if has_text_quantity(text_chunks, visual_request):
+                chunks = text_chunks
+            else:
+                try:
+                    async with db.begin_nested():
+                        visual_answer = await resolve_visual_quantity(db, user_id, document_ids, settings, visual_request)
+                        if visual_answer is None and visual_request.targets and document_ids:
+                            visual_answer = await resolve_visual_quantity(
+                                db, user_id, document_ids, settings, visual_request, pdf_fallback=True,
+                            )
+                except DBAPIError:
+                    pass
     if visual_answer is not None:
         chunks = []
         graph_rag_status = "not_requested"

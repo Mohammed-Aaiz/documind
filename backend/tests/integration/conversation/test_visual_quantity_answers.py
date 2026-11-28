@@ -7,6 +7,7 @@ import pytest
 from PIL import Image, ImageDraw
 
 from auth.routes import create_access_token
+from chat.rag import SourceChunk
 from config import get_settings
 from documents.models import DocumentPageExtraction
 from generation import service as generation_service
@@ -137,6 +138,58 @@ async def test_quantity_uses_only_selected_owned_figures_and_declines_ambiguity(
     ambiguous = await ask(question, first, second)
     assert ambiguous["abstained"] and not ambiguous["sources"]
     assert ambiguous["evidenceSelection"]["visualQuantityReason"] == "multiple_images"
+
+
+@pytest.mark.asyncio
+async def test_implicit_quantity_prefers_supported_text_and_explicit_image_request_uses_ocr(
+    visual_chat, db_session, monkeypatch, tmp_path,
+):
+    owner, ask = visual_chat
+    image = await _source(db_session, owner.id, "stock.png", path=tmp_path / "stock.png",
+                          ocr=_ocr_inventory(24))
+    text = "The workshop currently has 8 hex bolts."
+    document, (chunk,) = await create_document_with_chunks(
+        db_session, owner.id, name="current-stock.pdf", chunks=[{"content": text, "page": 1}],
+    )
+    await db_session.commit()
+    retrieve = AsyncMock(return_value=[
+        SourceChunk("image-chunk", "Hex bolts 24 pcs", .99, str(image.id), image.name, 1),
+        SourceChunk(str(chunk.id), text, .91, str(document.id), document.name, 1),
+    ])
+    monkeypatch.setattr(generation_service, "retrieve_evidence", retrieve)
+
+    generic = await ask("How many hex bolts?", image, document)
+    assert text in generic["answer"]
+    assert [source["documentId"] for source in generic["sources"]] == [str(document.id)]
+    retrieve.assert_awaited_once()
+
+    specific = await ask("How many hex bolts are shown in the image?", image, document)
+    assert "24 pcs" in specific["answer"]
+    assert [source["documentId"] for source in specific["sources"]] == [str(image.id)]
+    retrieve.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_image_quantity_rejects_far_right_value_when_header_is_missing(visual_chat, db_session):
+    owner, ask = visual_chat
+    source = await _source(db_session, owner.id, "stock.pdf", ocr=[
+        {"text": text, "bbox": box, "confidence": .99}
+        for text, box in [
+            ("Item", [.08, .10, .18, .16]),
+            ("Qty", [.45, .10, .52, .16]),
+            ("Hex bolts", [.08, .24, .29, .30]),
+            ("19", [.82, .24, .87, .30]),
+            ("Spring washers", [.08, .38, .31, .44]),
+            ("18 pcs", [.50, .38, .57, .44]),
+        ]
+    ])
+    await db_session.commit()
+
+    missing = await ask("How many hex bolts are shown in the image?", source)
+    assert missing["abstained"] and not missing["sources"]
+    right_aligned = await ask("How many spring washers are shown in the image?", source)
+    assert not right_aligned["abstained"]
+    assert "18 pcs" in right_aligned["answer"]
 
 
 @pytest.mark.asyncio

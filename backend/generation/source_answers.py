@@ -133,8 +133,10 @@ def _claim_key(text: str) -> tuple[str, ...]:
     match = re.search(r"(?i)\b(?:converts?|transforms?)\s+(?:the\s+)?([^.!?]+?)\s+into\s+([^.!?]+?)\s*[.!?]?\s*$", text)
     if match:
         from_terms, to_terms = [set(content_tokens(value)) for value in match.groups()]
-        if {"mechanical", "energy"} <= from_terms <= {"mechanical", "energy", "rotational"} and to_terms == {"electrical", "energy"}:
-            return ("mechanical-to-electrical",)
+        subject = tuple(content_tokens(text[:match.start()]))
+        if (subject and {"mechanical", "energy"} <= from_terms <= {"mechanical", "energy", "rotational"}
+                and to_terms == {"electrical", "energy"}):
+            return ("mechanical-to-electrical", *subject)
     return ("exact", " ".join(text.casefold().split()))
 
 
@@ -250,7 +252,7 @@ def assemble_source_answer(question: str, chunks: Sequence[Any], marks: int) -> 
     example_chunks = [chunk for chunk in chunks if getattr(chunk, "topic_context_kind", None) == "adaptive_topic"]
     focused = [chunk for chunk in chunks if getattr(chunk, "topic_context_kind", None) == "focused_section"]
     focus = bool(subject and (example_chunks or focused))
-    if count is not None and example_chunks:
+    if count is not None:
         chunks = example_chunks
     elif focus:
         chunks = focused
@@ -686,5 +688,3 @@ def assemble_source_answer(question: str, chunks: Sequence[Any], marks: int) -> 
     if omitted:
         result.warnings.append("Some retrieved evidence was omitted for the requested depth or output budget.")
     return result
-
-

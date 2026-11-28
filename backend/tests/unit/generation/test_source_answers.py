@@ -11,6 +11,28 @@ def chunk(key, body, path):
     return SourceChunk(key, body, .9, "doc", "learning.pdf", 1, heading_path=path)
 
 
+def test_counted_example_requires_a_validated_member():
+    result = assemble_source_answer("Give one example of renewable energy", [
+        chunk("history", "Renewable energy has a long history across many countries.",
+              ("Renewable Energy", "History")),
+    ], 5)
+
+    assert not result.answer
+    assert result.selection["answerStatus"] == "insufficient_requested_examples"
+
+
+def test_conversion_claims_about_different_subjects_stay_in_the_answer():
+    alternator = "The alternator converts mechanical energy into electrical energy."
+    dynamo = "The dynamo converts mechanical energy into electrical energy."
+    result = assemble_source_answer("Compare the alternator and dynamo", [
+        chunk("a", alternator, ("Alternator",)),
+        chunk("d", dynamo, ("Dynamo",)),
+    ], 10)
+
+    assert alternator in result.answer
+    assert dynamo in result.answer
+
+
 @pytest.fixture
 def hierarchy():
     return [
