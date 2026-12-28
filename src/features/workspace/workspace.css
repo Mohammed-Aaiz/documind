@@ -70,6 +70,57 @@
 @media(max-width:740px){.dm-library-shell{top:59px}.dm-workspace .dm-library-shell .dm-library{height:calc(100dvh - 59px)}}
 @media(prefers-reduced-motion:reduce){.dm-workspace,.dm-library-shell,.dm-workspace .dm-library-shell .dm-library{transition:none}}
 
+.dm-workspace-divider {
+  display: none;
+  width: 14px;
+  padding: 0;
+  cursor: col-resize;
+  touch-action: none;
+  user-select: none;
+  color: var(--dm-accent);
+}
+.dm-workspace-divider::before {
+  content: '';
+  position: absolute;
+  top: 50%;
+  left: 5px;
+  width: 4px;
+  height: 32px;
+  border-radius: 999px;
+  background: currentColor;
+  opacity: .5;
+  transform: translateY(-50%);
+}
+.dm-workspace-divider:hover::before,
+.dm-workspace-divider:focus-visible::before,
+.is-resizing-panel > .dm-workspace-divider-navigation::before,
+.dm-workspace.is-resizing-panel .dm-workspace-divider-sources::before { opacity: 1; }
+.dm-workspace-divider:focus-visible { outline: 2px solid currentColor; outline-offset: -2px; }
+.dm-workspace-divider-navigation { color: #b8cdb9; }
+@media(width > 1050px) {
+  .dm-sidebar { width: var(--dm-sidebar-width, 226px); }
+  .dm-main { margin-left: var(--dm-sidebar-width, 226px); }
+  .dm-workspace-divider:not([hidden]) { display: block; }
+  .dm-workspace-divider-navigation {
+    position: fixed;
+    inset: 0 auto 0 calc(var(--dm-sidebar-width, 226px) - 7px);
+    z-index: 41;
+  }
+  .dm-library-shell { position: relative; }
+  .dm-workspace-divider-sources {
+    position: absolute;
+    inset: 0 auto 0 0;
+    z-index: 1;
+  }
+  .dm-app.is-resizing-panel .dm-workspace,
+  .dm-workspace.is-resizing-panel { transition: none; }
+}
+@media(width > 1250px) {
+  .dm-sidebar { width: var(--dm-sidebar-width, 254px); }
+  .dm-main { margin-left: var(--dm-sidebar-width, 254px); }
+  .dm-workspace-divider-navigation { left: calc(var(--dm-sidebar-width, 254px) - 7px); }
+}
+
 /* Keep visually hidden labels inside the chat scroller, not the document. */
 .dm-conversation-body{position:relative}
 .dm-composer-area{flex-shrink:0;margin:0 auto}

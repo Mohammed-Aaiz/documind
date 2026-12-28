@@ -52,6 +52,7 @@ logger = logging.getLogger(__name__)
 #: would only push retrieved evidence out of the model's window.
 GRAPH_EXPANSION_SEED_COUNT = 3
 GRAPH_EXPANSION_MAX_ADDED = 4
+KNOWLEDGE_GRAPH_MAX_HOPS = 3
 
 
 class RetrievedEvidence(list):
@@ -457,6 +458,68 @@ async def _expand_long_form_evidence(db, user_id: str, chunks: Sequence[object])
     return expanded
 
 
+async def _select_retrieval_route(question: str, *, allow_router_model: bool, explicit_chain: bool):
+    from generation.query_router import route_query, route_query_locally
+
+    if allow_router_model and not explicit_chain:
+        return await route_query(question)
+    decision = route_query_locally(question)
+    if explicit_chain and decision.path == "semantic":
+        return replace(decision, path="graph", reason="The question requests an entity path.")
+    return decision
+
+
+def _graph_evidence(candidates, *, allowed=None):
+    from chat.rag import SourceChunk, RETRIEVAL_KNOWLEDGE_GRAPH
+
+    # Discard a whole chain if a source is out of scope or its quote is absent.
+    # Scope is applied in SQL, with this check before forwarding evidence.
+    chunks = []
+    for item in candidates:
+        complete_chain = bool(getattr(item, "complete_chain", False))
+        if allowed is not None and str(item.document_id) not in allowed:
+            if complete_chain:
+                return []
+            continue
+        if complete_chain and (not item.evidence_quote or item.evidence_quote not in item.content):
+            return []
+        chunks.append(SourceChunk(
+            chunk_id=item.chunk_id, content=item.content, score=0.0,
+            document_id=item.document_id, document_name=item.document_name,
+            page=item.page, heading_path=item.heading_path, section=item.section,
+            retrieval_path=RETRIEVAL_KNOWLEDGE_GRAPH,
+            knowledge_graph_path=item.graph_path, knowledge_graph_hops=item.hops,
+            knowledge_graph_predicate=item.predicate, knowledge_graph_quote=item.evidence_quote,
+            knowledge_graph_complete_chain=complete_chain,
+        ))
+    return chunks
+
+
+def _with_graph_evidence(chunk, relation, *, retrieval_path):
+    return replace(
+        chunk, retrieval_path=retrieval_path, knowledge_graph_path=relation.knowledge_graph_path,
+        knowledge_graph_hops=relation.knowledge_graph_hops,
+        knowledge_graph_predicate=relation.knowledge_graph_predicate,
+        knowledge_graph_quote=relation.knowledge_graph_quote,
+        knowledge_graph_complete_chain=relation.knowledge_graph_complete_chain,
+    )
+
+
+def _reserve_graph_chain(values, chain):
+    """Retain every path source in traversal order when optional ranking drops a hop."""
+    if not chain:
+        return values
+    remaining = {str(value.chunk_id): value for value in values}
+    reserved = []
+    for source in chain:
+        candidate = remaining.pop(str(source.chunk_id), None)
+        if (candidate is not None and candidate.content == source.content
+                and candidate.document_id == source.document_id):
+            source = _with_graph_evidence(candidate, source, retrieval_path=source.retrieval_path)
+        reserved.append(source)
+    return [*reserved, *remaining.values()]
+
+
 async def retrieve_evidence(
     db,
     user_id: str,
@@ -505,8 +568,9 @@ async def retrieve_evidence(
 
     routing = {"path": "both", "source": "disabled", "reason": "Legacy callers search both indexes.", "latencyMs": 0}
     graph_state = None
+    explicit_chain = False
     if query_routing:
-        from graph.service import knowledge_graph_status
+        from graph.service import knowledge_graph_status, requested_knowledge_graph_path
         try:
             async with db.begin_nested():
                 graph_state = await knowledge_graph_status(db, user_id)
@@ -514,8 +578,9 @@ async def retrieve_evidence(
             logger.warning("Graph availability check failed", exc_info=True)
             graph_state = "unavailable"
         if graph_state == "available":
-            from generation.query_router import route_query, route_query_locally
-            decision = await route_query(question) if allow_router_model else route_query_locally(question)
+            explicit_chain = requested_knowledge_graph_path(question) is not None
+            decision = await _select_retrieval_route(
+                question, allow_router_model=allow_router_model, explicit_chain=explicit_chain)
             routing = {"path": decision.path, "source": decision.source, "reason": decision.reason,
                        "latencyMs": decision.latency_ms, "provider": decision.provider, "hosted": decision.hosted}
         else:
@@ -524,7 +589,7 @@ async def retrieve_evidence(
             routing = {"path": "semantic", "source": "index-availability",
                        "reason": "Use dense and document structure evidence without model routing.", "latencyMs": 0}
 
-    async def finish(values, graph_status):
+    async def finish(values, graph_status, chain=()):
         from generation.diagnostic_capture import enabled, record, sources
         from generation.topic_context import requested_examples
         if enabled():
@@ -536,6 +601,7 @@ async def retrieve_evidence(
             if values:
                 values, reranking = await rerank_candidates(question, values, top_k=top_k)
                 routing["reranker"] = reranking
+            values = _reserve_graph_chain(values, chain)
             if not example_count:
                 try:
                     values = await add_named_topic_anchors(db, user_id, question, values)
@@ -587,7 +653,8 @@ async def retrieve_evidence(
                     except Exception:
                         logger.warning("Visual patch search unavailable; retaining text evidence", exc_info=True)
                         routing["visualIndex"] = "unavailable"
-        if query_routing and values:
+        if query_routing and (values or chain):
+            values = _reserve_graph_chain(values, chain)
             from generation.spatial_retrieval import enrich_spatial_sources
             try:
                 async with db.begin_nested():
@@ -595,7 +662,7 @@ async def retrieve_evidence(
             except Exception:
                 logger.warning("Spatial context unavailable; preserving retrieved text", exc_info=True)
                 spatial_status = "unavailable"
-        return RetrievedEvidence(values, knowledge_graph_status=graph_status,
+        return RetrievedEvidence(_reserve_graph_chain(values, chain), knowledge_graph_status=graph_status,
                                  routing=routing, spatial_status=spatial_status)
 
     chunks = [] if routing["path"] == "graph" else await dense_search()
@@ -606,7 +673,7 @@ async def retrieve_evidence(
     graph_status = "empty"
     graph_chunks = []
     try:
-        from chat.rag import RETRIEVAL_HYBRID, RETRIEVAL_KNOWLEDGE_GRAPH, SourceChunk
+        from chat.rag import RETRIEVAL_HYBRID
         from graph.service import knowledge_graph_status, retrieve_knowledge_graph_candidates
 
         # Keep this optional path inside a savepoint. If the additive KG
@@ -615,8 +682,9 @@ async def retrieve_evidence(
         async def query_graph():
             return (
                 await retrieve_knowledge_graph_candidates(
-                    db, user_id, question, max_hops=3,
-                    max_candidates=min(4, max(1, top_k)),
+                    db, user_id, question, max_hops=KNOWLEDGE_GRAPH_MAX_HOPS,
+                    max_candidates=min(4, max(KNOWLEDGE_GRAPH_MAX_HOPS if explicit_chain else 1, top_k)),
+                    **({"require_complete_path": True} if explicit_chain else {}),
                 ),
                 await knowledge_graph_status(db, user_id),
             )
@@ -627,24 +695,9 @@ async def retrieve_evidence(
                 graph_candidates, graph_state = await query_graph()
         else:  # small unit-test adapters may expose only execute()
             graph_candidates, graph_state = await query_graph()
-        graph_chunks = [
-            SourceChunk(
-                chunk_id=item.chunk_id,
-                content=item.content,
-                score=0.0,
-                document_id=item.document_id,
-                document_name=item.document_name,
-                page=item.page,
-                heading_path=item.heading_path,
-                section=item.section,
-                retrieval_path=RETRIEVAL_KNOWLEDGE_GRAPH,
-                knowledge_graph_path=item.graph_path,
-                knowledge_graph_hops=item.hops,
-                knowledge_graph_predicate=item.predicate,
-                knowledge_graph_quote=item.evidence_quote,
-            )
-            for item in graph_candidates
-        ]
+        graph_chunks = _graph_evidence(graph_candidates)
+        if explicit_chain:
+            graph_chunks = [chunk for chunk in graph_chunks if chunk.knowledge_graph_complete_chain]
         if graph_chunks:
             graph_status = "retrieved"
         elif graph_state == "available":
@@ -661,6 +714,9 @@ async def retrieve_evidence(
         logger.warning("Entity-relation graph retrieval failed; using existing evidence paths", exc_info=True)
         graph_status = "unavailable"
 
+    if explicit_chain:
+        routing["knowledgeGraphChainStatus"] = "retrieved" if graph_chunks else (
+            "unavailable" if graph_status == "unavailable" else "no_complete_path")
     if not graph_chunks:
         if routing["path"] == "graph":
             # A routing prediction is not an answerability decision. A missing
@@ -677,14 +733,10 @@ async def retrieve_evidence(
             existing = chunks[existing_index]
             # Keep its prior retrieval path and raw score; attach the KG trail
             # without counting the same source chunk twice.
-            chunks[existing_index] = replace(
-                existing,
-                retrieval_path=RETRIEVAL_HYBRID,
-                knowledge_graph_path=candidate.knowledge_graph_path,
-                knowledge_graph_hops=candidate.knowledge_graph_hops,
-                knowledge_graph_predicate=candidate.knowledge_graph_predicate,
-                knowledge_graph_quote=candidate.knowledge_graph_quote,
-            )
+            if candidate.knowledge_graph_complete_chain and existing.content != candidate.content:
+                chunks[existing_index] = candidate
+            else:
+                chunks[existing_index] = _with_graph_evidence(existing, candidate, retrieval_path=RETRIEVAL_HYBRID)
             continue
         by_id[candidate.chunk_id] = -1
         additions.append(candidate)
@@ -703,7 +755,13 @@ async def retrieve_evidence(
     merged.sort(key=lambda chunk: (-float(chunk.fusion_score or 0),
                                   min(primary_rank.get(chunk.chunk_id, 1000), graph_rank.get(chunk.chunk_id, 1000)),
                                   chunk.chunk_id))
-    return await finish(merged, graph_status)
+    merged_by_id = {str(chunk.chunk_id): chunk for chunk in merged}
+    chain = [merged_by_id[str(chunk.chunk_id)] for chunk in graph_chunks
+             if query_routing and chunk.knowledge_graph_complete_chain]
+    if chain:
+        routing["knowledgeGraphChainSources"] = len(chain)
+        merged = _reserve_graph_chain(merged, chain)
+    return await finish(merged, graph_status, chain)
 
 
 async def _retrieve_scoped_evidence(db, user_id: str, question: str, top_k: int,
@@ -716,7 +774,7 @@ async def _retrieve_scoped_evidence(db, user_id: str, question: str, top_k: int,
     and each existing loader also applies authenticated ownership predicates.
     """
     import uuid
-    from chat.rag import retrieve_hybrid_chunks, retrieve_table_row_evidence, table_evidence_enabled
+    from chat.rag import RETRIEVAL_HYBRID, retrieve_hybrid_chunks, retrieve_table_row_evidence, table_evidence_enabled
     from generation.reranking import rerank_candidates
     from generation.topic_context import expand_example_context, expand_topic_context, requested_examples
     from generation.spatial_retrieval import enrich_spatial_sources
@@ -732,37 +790,39 @@ async def _retrieve_scoped_evidence(db, user_id: str, question: str, top_k: int,
     allowed = set(selected)
     graph_status = "not_requested"
     graph_values = []
+    explicit_chain = False
     if query_routing:
-        from graph.service import knowledge_graph_status, retrieve_knowledge_graph_candidates
-        from chat.rag import SourceChunk, RETRIEVAL_KNOWLEDGE_GRAPH
+        from graph.service import (
+            knowledge_graph_status, requested_knowledge_graph_path, retrieve_knowledge_graph_candidates,
+        )
         try:
             async with db.begin_nested():
                 graph_status = await knowledge_graph_status(db, user_id, document_ids=selected)
             routing["path"] = "semantic"
             if graph_status == "available":
-                from generation.query_router import route_query, route_query_locally
-                decision = await route_query(question) if allow_router_model else route_query_locally(question)
+                explicit_chain = requested_knowledge_graph_path(question) is not None
+                decision = await _select_retrieval_route(
+                    question, allow_router_model=allow_router_model, explicit_chain=explicit_chain)
                 routing.update(path=decision.path, source=decision.source, reason=decision.reason,
                                latencyMs=decision.latency_ms, provider=decision.provider, hosted=decision.hosted)
                 if routing["path"] != "semantic":
                     async with db.begin_nested():
                         candidates = await retrieve_knowledge_graph_candidates(
-                            db, user_id, question, document_ids=selected, max_hops=3,
-                            max_candidates=min(4, max(1, top_k)))
-                    graph_values = [SourceChunk(
-                        chunk_id=item.chunk_id, content=item.content, score=0.0,
-                        document_id=item.document_id, document_name=item.document_name,
-                        page=item.page, heading_path=item.heading_path, section=item.section,
-                        retrieval_path=RETRIEVAL_KNOWLEDGE_GRAPH,
-                        knowledge_graph_path=item.graph_path, knowledge_graph_hops=item.hops,
-                        knowledge_graph_predicate=item.predicate, knowledge_graph_quote=item.evidence_quote,
-                    ) for item in candidates if str(item.document_id) in allowed]
+                            db, user_id, question, document_ids=selected, max_hops=KNOWLEDGE_GRAPH_MAX_HOPS,
+                            max_candidates=min(4, max(KNOWLEDGE_GRAPH_MAX_HOPS if explicit_chain else 1, top_k)),
+                            **({"require_complete_path": True} if explicit_chain else {}))
+                    graph_values = _graph_evidence(candidates, allowed=allowed)
+                    if explicit_chain:
+                        graph_values = [chunk for chunk in graph_values if chunk.knowledge_graph_complete_chain]
                     graph_status = "retrieved" if graph_values else "available_no_match"
                 else:
                     graph_status = "not_requested"
         except Exception:
             logger.warning("Scoped graph search unavailable; retaining semantic retrieval", exc_info=True)
             graph_status = "unavailable"
+    if explicit_chain:
+        routing["knowledgeGraphChainStatus"] = "retrieved" if graph_values else (
+            "unavailable" if graph_status == "unavailable" else "no_complete_path")
     values = []
     if routing["path"] != "graph" or not graph_values:
         values = await retrieve_hybrid_chunks(db, user_id, question, top_k=top_k,
@@ -770,11 +830,21 @@ async def _retrieve_scoped_evidence(db, user_id: str, question: str, top_k: int,
         if routing["path"] == "graph":
             routing["denseRescue"] = True
     # Retain the graph quotation and trail when both routes find the same chunk.
-    by_id = {str(value.chunk_id): value for value in values}
-    by_id.update({str(value.chunk_id): value for value in graph_values})
+    by_id = {str(value.chunk_id): value for value in values if str(value.document_id) in allowed}
+    for relation in graph_values:
+        identity = str(relation.chunk_id)
+        existing = by_id.get(identity)
+        if (relation.knowledge_graph_complete_chain and existing is not None
+                and existing.content == relation.content and existing.document_id == relation.document_id):
+            relation = _with_graph_evidence(existing, relation, retrieval_path=RETRIEVAL_HYBRID)
+        by_id[identity] = relation
     values = list(by_id.values())
-    values = [value for value in values if str(value.document_id) in allowed]
+    chain = [by_id[str(chunk.chunk_id)] for chunk in graph_values if chunk.knowledge_graph_complete_chain]
+    if chain:
+        routing["knowledgeGraphChainSources"] = len(chain)
+        values = _reserve_graph_chain(values, chain)
     values, routing["reranker"] = await rerank_candidates(question, values, top_k=top_k)
+    values = _reserve_graph_chain(values, chain)
     try:
         if query_routing and requested_examples(question):
             values, routing["topicContext"] = await expand_example_context(
@@ -784,7 +854,7 @@ async def _retrieve_scoped_evidence(db, user_id: str, question: str, top_k: int,
     except Exception:
         logger.warning("Scoped topic expansion unavailable; retaining scoped seeds", exc_info=True)
         routing["topicContext"] = {"status": "unavailable"}
-    values = [value for value in values if str(value.document_id) in allowed]
+    values = _reserve_graph_chain([value for value in values if str(value.document_id) in allowed], chain)
     if values and table_evidence_enabled():
         try:
             async with db.begin_nested():
@@ -822,7 +892,7 @@ async def _retrieve_scoped_evidence(db, user_id: str, question: str, top_k: int,
         except Exception:
             logger.warning("Scoped page enrichment unavailable; retaining text", exc_info=True)
             spatial_status = "unavailable"
-    return RetrievedEvidence([value for value in values if str(value.document_id) in allowed],
+    return RetrievedEvidence(_reserve_graph_chain([value for value in values if str(value.document_id) in allowed], chain),
              routing=routing, knowledge_graph_status=graph_status, spatial_status=spatial_status)
 
 

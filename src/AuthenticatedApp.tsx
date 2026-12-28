@@ -4,6 +4,7 @@ import { PageLoadBoundary } from './components/common/PageLoadBoundary';
 import { SettingsProvider } from './context/SettingsContext';
 import { WorkspaceProvider, useWorkspace } from './context/WorkspaceContext';
 import { WorkspaceSidebar, Icon } from './features/workspace/WorkspaceSidebar';
+import { WorkspaceDivider } from './features/workspace/WorkspaceDivider';
 import { WorkspacePage } from './pages/WorkspacePage';
 import type { Page } from './types';
 
@@ -44,6 +45,7 @@ function AuthenticatedShell() {
   return <div className="dm-app" data-workspace={workspace}>
     <a className="dm-skip-link" href="#main-content">Skip to content</a>
     <WorkspaceSidebar page={page} onNavigate={navigate} open={navigationOpen} onClose={closeNavigation} />
+    <WorkspaceDivider panel="navigation" hidden={page !== 'workspace'} />
     <main className={`dm-main ${page === 'workspace' && headerCompact ? 'is-header-compact' : ''}`} id="main-content" onScrollCapture={onWorkspaceScroll}>
       <header className="dm-topbar" onFocusCapture={() => setHeaderCompact(false)}><div><button className="dm-icon-button dm-menu-toggle" aria-label="Open navigation" onClick={() => setNavigationOpen(true)}><Icon name="menu" /></button><span>My workspace</span><Icon name="chevron_right" /><strong>{page === 'workspace' ? (workspace === 'student' ? 'Study & learn' : 'Research & discover') : page === 'reliability' ? 'Evidence & reliability' : page === 'verification' ? 'Media analysis' : 'Settings'}</strong></div><span className="dm-topbar-note"><span />Evidence comes first</span></header>
       <SettingsProvider enabled={settingsVisited}>

@@ -19,6 +19,7 @@ _CONVERSION = re.compile(r"\bconverts\s+([^.!?]+?)\s+into\s+([^.!?]+)")
 _DIRECTED_VERB = re.compile(
     r"\b(?:feeds?|drives?|powers?|suppl(?:y|ies)|controls?|causes?|transfers?|"
     r"push(?:es)?|pulls?|heats?|cools?|enters?|leaves?|supports?|discharges?|"
+    r"increases?|decreases?|reduces?|raises?|lowers?|"
     r"leads?\s+to|flows?\s+into|passes?\s+through)\b"
 )
 _QUANTITY = re.compile(
@@ -46,6 +47,13 @@ _QUALIFIERS = (
     (r"\b(?:only if|only when|unless|except|only)\b", "restriction"),
     (r"\b(?:if|when|provided that)\b", "condition"),
     (r"\b(?:approximately|roughly|about(?=\s+\d))\b", "approximate"),
+    (r"\bgreatly\b", "greatly"),
+    (r"\bsubstantially\b", "substantially"),
+    (r"\bconsiderably\b", "considerably"),
+    (r"\bsignificantly\b", "significantly"),
+    (r"\bslightly\b", "slightly"),
+    (r"\bmarginally\b", "marginally"),
+    (r"\bminimally\b", "minimally"),
     (r"\b(?:non[-‑ ]condensing)\b", "noncondensing"),
     (r"\b(?:above|higher than|greater than|more than|over(?=\s+\d))\b", "above"),
     (r"\b(?:below|lower than|less than|under(?=\s+\d))\b", "below"),

@@ -23,7 +23,23 @@ MAX_POOL_CHARACTERS = 128_000
 WHOLE_SPAN_ALLOWANCE = 10
 
 _STEP_NUMBER = re.compile(r"^\s*(\d{1,2})[.)]\s+")
+_RUNNING_LINES = re.compile(r"(?m)^[ \t]*(?:(?i:module[ \t]+\d+)|CONVERSION)[ \t]*\r?(?:\n|$)")
 _PROCESS_HEADING = re.compile(r"\b(?:working|operating|operation|steps?|procedure|process)\b", re.I)
+_WORKING_PRINCIPLE = re.compile(r"\b(?:basic )?(?:working|operating) principle\b", re.I)
+_NAMED_SUBJECT = r"[\w-]+(?:\s+[\w-]+){0,5}?"
+_DEFINITION_LOCATION = re.compile(
+    rf"(?:what is|define)\s+(?:the\s+)?({_NAMED_SUBJECT})\s*,?\s+and\s+"
+    r"where does it (?:occur|take place)", re.I,
+)
+_TWO_DEFINITIONS = re.compile(
+    rf"(?:what is|define)\s+(?:the\s+)?({_NAMED_SUBJECT})\s*,?\s+and\s+"
+    rf"(?:what is|define)\s+(?:the\s+)?({_NAMED_SUBJECT})", re.I,
+)
+_NAMED_COMPARISON = re.compile(
+    rf"(?:compare|contrast|(?:what (?:is|are) the )?differences? between)\s+"
+    rf"(?:the\s+)?({_NAMED_SUBJECT})\s+(?:and|with|to|versus|vs\.?)\s+"
+    rf"(?:the\s+)?({_NAMED_SUBJECT})", re.I,
+)
 _PROCESS_OUTCOME = re.compile(r"\b(?:converts?|transform\w*|turns?)\b[^.]{0,100}\binto\b", re.I)
 _MECHANISM = re.compile(
     r"\b(?:working principle|operat\w*|converts?|produces?|rotat\w*|transfers?|"
@@ -53,6 +69,32 @@ def _is_explicit_definition(text: str, concepts: set[str]) -> bool:
     ))
 
 
+def _part_patterns(question: str) -> list[tuple[str, re.Pattern]]:
+    """Recognize a few explicit two-part forms with exact source anchors."""
+    question = topic_context.without_diagram_format(question)
+    location = _DEFINITION_LOCATION.fullmatch(question)
+    definitions = _TWO_DEFINITIONS.fullmatch(question)
+    comparison = _NAMED_COMPARISON.fullmatch(question)
+    match = location or definitions or comparison
+    if not match:
+        return []
+    subjects = tuple(" ".join(item.split()) for item in match.groups())
+    if any(re.search(r"\b(?:and|or|the first|the second|the two|such|this|that|these|those|them)\b", item, re.I)
+           for item in subjects) or len({item.casefold() for item in subjects}) != len(subjects):
+        return []
+    wording = [r"\s+".join(map(re.escape, item.split())) for item in subjects]
+    if comparison:
+        return [(f"Explain {name}", re.compile(rf"\b{terms}\b", re.I)) for name, terms in zip(subjects, wording)]
+    parts = [(f"What is {name}?", re.compile(
+        rf"^\s*(?:the\s+)?{terms}\s+(?:is|are|means|refers to|denotes)\b", re.I,
+    )) for name, terms in zip(subjects, wording)]
+    if location:
+        parts.append((f"Where does {subjects[0]} occur?", re.compile(
+            rf"\b{wording[0]}\s+(?:primarily\s+)?(?:occurs?|takes? place|happens?)\s+(?:in|inside|within|at|on)\s+\w", re.I,
+        )))
+    return parts
+
+
 @dataclass
 class SourceAnswer:
     answer: str = ""
@@ -80,7 +122,12 @@ def _units(content: str, path: tuple[str, ...], element_type: str) -> list[tuple
     # Single newlines often reflect PDF line wrapping. Split on paragraph or
     # list boundaries, retaining exact embedded newlines inside each sentence.
     boundaries = [start]
-    for boundary in re.finditer(r"\n[ \t]*\n+|\n(?=[ \t]*(?:[-*•]|\d+[.)])\s+)", content[start:]):
+    # Keep running markers out of the excerpts without joining noncontiguous
+    # text across one. Each returned offset still names an exact source span.
+    for boundary in re.finditer(
+        rf"{_RUNNING_LINES.pattern}|\n[ \t]*\n+|\n(?=[ \t]*(?:[-*•]|\d+[.)])\s+)",
+        content[start:],
+    ):
         boundaries.extend((start + boundary.start(), start + boundary.end()))
     boundaries.append(len(content))
     for left_boundary, right_boundary in zip(boundaries[::2], boundaries[1::2]):
@@ -114,8 +161,7 @@ def _focus_heading(chunk: Any, content: str) -> tuple[int, int] | None:
     """Recognize compact observed headings rather than extracted prose blocks."""
     if getattr(chunk, "element_type", None) != "heading":
         return None
-    continuation = re.match(r"\s*conversion[ \t]*\n", content, re.I)
-    start = continuation.end() if continuation else 0
+    start = _after_running_prefix(content)
     body = content[start:].strip()
     if (not body or _STEP_NUMBER.match(body) or len(body.split()) > 7 or "\n" in body or re.search(r"[.!?→⇒]|->", body)
             or re.match(r"(?i)^(?:the|an?)\s+.+\b(?:is|are|converts?)\b", body)
@@ -123,6 +169,13 @@ def _focus_heading(chunk: Any, content: str) -> tuple[int, int] | None:
         return None
     left = content.index(body, start)
     return left, left + len(body)
+
+
+def _after_running_prefix(content: str) -> int:
+    start = 0
+    while marker := _RUNNING_LINES.match(content, start):
+        start = marker.end()
+    return start
 
 
 def _claim_key(text: str) -> tuple[str, ...]:
@@ -172,7 +225,7 @@ def _prefix_heading_span(content: str, path: tuple[str, ...], label: str) -> tup
     return None
 
 
-def _process_excerpt(pool, headings, target: int) -> list:
+def _process_excerpt(pool, headings, target: int, *, prioritize_stages: bool = False) -> list:
     """Keep a native numbered process together, using only intact source sentences."""
     ordered = sorted(pool, key=lambda item: (item[0], item[4]))
     steps = []
@@ -197,7 +250,9 @@ def _process_excerpt(pool, headings, target: int) -> list:
     if len(steps) < 3:
         return []
 
-    chosen = ordered[:process_start]
+    # When the question names a sequence of stages, reserve the budget for
+    # the procedure and its explanatory spans before any general background.
+    chosen = [] if prioritize_stages else ordered[:process_start]
     active_headings = {headings[unit[0]][0]: headings[unit[0]] for unit in chosen if headings.get(unit[0])}
     active_headings[step_heading[0]] = step_heading
 
@@ -239,16 +294,75 @@ def _process_excerpt(pool, headings, target: int) -> list:
     return chosen
 
 
+def _assemble_graph_chain(chunks: Sequence[Any], marks: int, target: int) -> SourceAnswer:
+    """Keep every retrieved path passage together in traversal order."""
+    sources = list({str(chunk.chunk_id): chunk for chunk in chunks}.values())
+    units = []
+    path = getattr(sources[0], "knowledge_graph_path", None)
+    for index, chunk in enumerate(sources, 1):
+        content = str(chunk.content or "")
+        quote = getattr(chunk, "knowledge_graph_quote", None)
+        if not path or chunk.knowledge_graph_path != path or not quote or quote not in content:
+            break
+        start = content.index(quote)
+        units.append({
+            "source": index, "chunkId": str(chunk.chunk_id), "kind": "source_span",
+            "start": start, "end": start + len(quote), "text": quote, "depth": 0,
+            "headingPath": list(getattr(chunk, "heading_path", None) or ()),
+            "chunkIndex": getattr(chunk, "chunk_index", None),
+        })
+    words = sum(len(unit["text"].split()) for unit in units)
+    status = "complete"
+    if len(units) != len(sources):
+        status = "invalid_source"
+    elif words > target + WHOLE_SPAN_ALLOWANCE:
+        status = "length_limit"
+    complete = status == "complete"
+    selection = {
+        "policy": "adaptive-source-depth-v3", "marks": marks, "units": units if complete else [],
+        "wordCount": words if complete else 0,
+        "answerStatus": "source_answer" if complete else "insufficient_evidence",
+        "evidencePoolStatus": "sufficient" if complete else "insufficient",
+        "answerLengthStatus": ("shorter_evidence" if words < target - WHOLE_SPAN_ALLOWANCE
+                               else "within_target") if complete else "insufficient",
+        "answerWordTarget": target, "evidencePoolWordCount": words,
+        "knowledgeGraphChainStatus": status, "offsetBasis": "stored_chunk_text",
+        "ordering": "graph_path", "coverage": "bounded_selection",
+    }
+    if not complete:
+        warning = ("The complete relation path could not fit the requested answer depth."
+                   if status == "length_limit" else "A relation path passage could not be matched to its source.")
+        return SourceAnswer(selection=selection, warnings=[warning])
+    blocks = [EvidenceBlock(index=unit["source"], content=unit["text"], chunk_id=str(chunk.chunk_id),
+        document_id=str(chunk.document_id), document_name=chunk.document_name, page=chunk.page,
+        heading_path=getattr(chunk, "heading_path", None), section=getattr(chunk, "section", None))
+        for unit, chunk in zip(units, sources)]
+    return SourceAnswer(answer="\n\n".join(f"{unit['text']} [{unit['source']}]" for unit in units),
+        sources=sources, blocks=blocks, selection=selection,
+        warnings=["The path passages preserve the stored source wording. Check the cited pages for context."])
+
+
 def assemble_source_answer(question: str, chunks: Sequence[Any], marks: int) -> SourceAnswer:
     """Narrow a relevant pool by topic coverage, then choose intact source spans."""
-    result = SourceAnswer()
     target = ANSWER_WORD_TARGETS.get(marks, ANSWER_WORD_TARGETS[10])
+    chain = [chunk for chunk in chunks if getattr(chunk, "knowledge_graph_complete_chain", False)]
+    if chain:
+        return _assemble_graph_chain(chain, marks, target)
+    result = SourceAnswer()
     ceiling = target + WHOLE_SPAN_ALLOWANCE
     intent = classify_question(question)
     # Topic recovery provides stable ids for counted examples and leaves raw
     # labels/offsets intact for the assembler to verify.
     count = topic_context.requested_examples(question)
-    subject = topic_context.example_subject(question) if count is not None else explanation_subject(question)
+    required_parts = _part_patterns(question)
+    direct_subject = topic_context.definition_subject(question)
+    subject = (topic_context.example_subject(question) if count is not None
+               else explanation_subject(question) or direct_subject)
+    definition_pattern = None
+    if direct_subject:
+        named_words = r"\s+".join(map(re.escape, direct_subject.split()))
+        definition_pattern = re.compile(rf"^\s*(?:the\s+)?{named_words}\s+"
+                                        r"(?:is|are|means|refers to|denotes)\b", re.I)
     example_chunks = [chunk for chunk in chunks if getattr(chunk, "topic_context_kind", None) == "adaptive_topic"]
     focused = [chunk for chunk in chunks if getattr(chunk, "topic_context_kind", None) == "focused_section"]
     focus = bool(subject and (example_chunks or focused))
@@ -306,6 +420,7 @@ def assemble_source_answer(question: str, chunks: Sequence[Any], marks: int) -> 
     cluster_by_rank = {}
     cluster_headings = {}
     cluster_names = {}
+    native_types = set()
     active_headings = {}
     active_types = {}
     observed_paths = {}
@@ -333,7 +448,7 @@ def assemble_source_answer(question: str, chunks: Sequence[Any], marks: int) -> 
         if root:
             structured = True
         kind = str(getattr(chunk, "element_type", "") or "")
-        if kind in ("header", "footer"):
+        if kind in ("header", "footer") or _RUNNING_LINES.fullmatch(content.strip()):
             continue
         context_id = getattr(chunk, "topic_context_id", None)
         context_kind = getattr(chunk, "topic_context_kind", None)
@@ -341,15 +456,17 @@ def assemble_source_answer(question: str, chunks: Sequence[Any], marks: int) -> 
         child = next((label for label in relative_path
                       if not _ORG_LABEL.match(label.strip()) and len(label.split()) <= 10
                       and not _STEP_NUMBER.match(label)), None)
-        type_match = _NATIVE_TYPE_LABEL.match(re.sub(r"^\s*conversion[ \t]*\n", "", content, flags=re.I)) if focus else None
+        prefix_end = _after_running_prefix(content)
+        type_match = _NATIVE_TYPE_LABEL.match(content[prefix_end:]) if focus else None
         body_offset = 0
         if type_match is not None:
             label = type_match[1].strip()
-            left = content.index(label)
+            left = content.index(label, prefix_end + type_match.start(1))
             body_offset = left + len(label)
             body_offset += len(content[body_offset:]) - len(content[body_offset:].lstrip(" :\t\r\n"))
             type_key = (*segment, label.casefold())
             active_types[segment] = type_key
+            native_types.add(type_key)
             cluster_names[type_key] = label
             cluster_headings.setdefault(type_key, (rank, chunk, (doc,), 1,
                                                    left, left + len(label), label, "source_heading"))
@@ -428,7 +545,10 @@ def assemble_source_answer(question: str, chunks: Sequence[Any], marks: int) -> 
                 decisive_terms & set(content_tokens(" ".join(root)))
             ):
                 scoped_root = ()
-            if not focus and not scoped_root and not paragraph_anchor and not (list_item and local_anchor and not definition_intent):
+            explicit_part = any(pattern.search(text) for _, pattern in required_parts)
+            if not focus and not scoped_root and not paragraph_anchor and not explicit_part and not (
+                list_item and local_anchor and not definition_intent
+            ):
                 continue
             unit_topic = topic
             if list_item and not focus:
@@ -550,11 +670,42 @@ def assemble_source_answer(question: str, chunks: Sequence[Any], marks: int) -> 
         return candidate
 
     depth_limit = {5: 1, 10: 3, 15: 8}.get(marks, 3)
-    process = _process_excerpt(pool, headings, target) if focus and not include_topics else []
-    if process:
+    for _, pattern in required_parts:
+        if any(pattern.search(item[6]) for item in chosen if item[7] == "source_span"):
+            continue
+        for item in sorted((item for item in pool if pattern.search(item[6])), key=lambda item: len(item[6].split())):
+            if add(excerpt(item), extra_allowance=35):
+                break
+    direct_definition = next((item for item in pool if definition_pattern and definition_pattern.match(item[6])), None)
+    process = []
+    if focus and not include_topics and not direct_definition:
+        process = _process_excerpt(pool, headings, target,
+                                   prioritize_stages=topic_context.requests_process_stages(question))
+    if direct_definition and add(direct_definition, extra_allowance=35):
+        # A definition can stand on its own. Retain its immediate explanatory
+        # continuation and short, balanced subtype descriptions where present.
+        companion = next((item for item in pool if item[0] == direct_definition[0]
+                          and item[4] > direct_definition[5]
+                          and not str(item[1].content)[direct_definition[5]:item[4]].strip()
+                          and re.match(r"(?:It|They|This)\b", item[6], re.I)), None)
+        if companion:
+            add(companion)
+        if marks >= 10:
+            principle = next((item for item in pool if _WORKING_PRINCIPLE.search(item[6])), None)
+            if principle:
+                add(excerpt(principle))
+        type_leads = [excerpt(group[0]) for key, group in groups.items() if key in native_types]
+        if len(type_leads) >= 2:
+            cost = sum(len(item[6].split()) + sum(len(heading[6].split()) for heading in (
+                cluster_headings.get(cluster_by_rank[item[0]]), headings.get(item[0]),
+            ) if heading) for item in type_leads)
+            if total_words + cost <= ceiling:
+                for item in type_leads:
+                    add(item)
+    elif process:
         for candidate in process:
             add(candidate)
-    else:
+    elif not required_parts or intent == "comparison":
         # Lead with the actual definition when available. Reserve the shortest
         # supported explanation for each requested example before taking detail.
         if count is None and (definition_intent or intent == "explanation"):
@@ -660,7 +811,12 @@ def assemble_source_answer(question: str, chunks: Sequence[Any], marks: int) -> 
             heading_path=getattr(chunk, "heading_path", None), section=getattr(chunk, "section", None)))
     covered_names = [cluster_names[key] for key in groups if key in covered]
     count_supported = count is None or len(covered_names) >= count
+    question_part_coverage = [{"query": query, "covered": any(pattern.search(unit["text"])
+                              for unit in selected if unit["kind"] == "source_span")}
+                              for query, pattern in required_parts]
+    missing_parts = [part["query"] for part in question_part_coverage if not part["covered"]]
     delivery_status = ("insufficient_requested_examples" if not count_supported else
+                       "insufficient_question_parts" if missing_parts else
                        "source_answer" if lines else "insufficient_evidence")
     result.answer = "\n\n".join(lines) if delivery_status == "source_answer" else ""
     length_status = ("shorter_evidence" if total_words < target - WHOLE_SPAN_ALLOWANCE else
@@ -676,11 +832,15 @@ def assemble_source_answer(question: str, chunks: Sequence[Any], marks: int) -> 
                         "omittedUnits": omitted,
                         "hierarchy": "extracted_heading_paths" if structured else "unavailable",
                         "coverage": "bounded_selection", "offsetBasis": "stored_chunk_text", "ordering": "document_page_then_chunk_index_with_retrieval_fallback"}
+    if question_part_coverage:
+        result.selection["questionPartCoverage"] = question_part_coverage
     result.warnings = ["Excerpts preserve stored document text; extraction/OCR accuracy and complete topic coverage are not guaranteed."]
     if not count_supported:
         result.warnings.append(
             f"The selected sources supported {len(covered_names)} of the {count} requested distinct examples."
         )
+    elif missing_parts:
+        result.warnings.append("The selected sources did not provide a supported passage for every requested part.")
     elif not lines:
         result.warnings.append("No intact source passage was available to answer this question.")
     if not structured:

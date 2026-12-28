@@ -207,6 +207,134 @@ async def test_original_default_bypasses_model_and_persists_source_selection(cli
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("answer_mode", ["original", "simple"])
+async def test_multipart_definition_and_location_keep_both_source_spans(client, account, monkeypatch, answer_mode):
+    headers, sessions = account
+    doc_id = str(uuid.uuid4())
+    definition = "Photosynthesis is the process by which plants use light to produce sugars."
+    location = "Photosynthesis occurs in the chloroplasts of plant cells."
+    sources = [
+        SourceChunk("definition", definition, .9, doc_id, "biology.pdf", 1, heading_path=("Photosynthesis",)),
+        SourceChunk("location", location, .9, doc_id, "biology.pdf", 2, heading_path=("Site of Photosynthesis",)),
+    ]
+    retrieve = AsyncMock(return_value=sources)
+    monkeypatch.setattr(generation.service, "retrieve_evidence", retrieve)
+
+    async def simplify(messages, **kwargs):
+        assert answer_mode == "simple"
+        prompt = json.loads(messages[-1]["content"])
+        spans = {str(unit["id"]): unit["text"] for unit in prompt["passages"] if unit["kind"] == "source_span"}
+        assert set(spans.values()) == {definition, location}
+        drafts = {key: value.replace("is the process by which plants use", "is how plants use")
+                  for key, value in spans.items()}
+        yield ProviderDelta(text=json.dumps(drafts), model="test-provider")
+        yield ProviderDelta(done=True, model="test-provider", finish_reason="stop")
+
+    monkeypatch.setattr(orchestration.service, "stream_answer", simplify)
+    response = await client.post(f"/api/conversation/{sessions['student']}/messages", headers=headers,
+        json={"question": "What is photosynthesis and where does it occur?", "answerMode": answer_mode,
+              "documentIds": [doc_id]})
+    assert response.status_code == 200, response.text
+    result = response.json()
+    assert not result["abstained"] and result["answerMode"] == answer_mode
+    assert [part["covered"] for part in result["evidenceSelection"]["questionPartCoverage"]] == [True, True]
+    assert result["originalAnswer"].index(definition) < result["originalAnswer"].index(location)
+    assert location in result["answer"]
+    assert ("Photosynthesis is how plants use light" if answer_mode == "simple" else definition) in result["answer"]
+    originals = {source.chunk_id: source.content for source in sources}
+    units = [u for u in result["evidenceSelection"]["units"] if u["kind"] == "source_span"]
+    assert {u["text"] for u in units} == {definition, location}
+    for unit in units:
+        assert originals[unit["chunkId"]][unit["start"]:unit["end"]] == unit["text"]
+        assert result["sources"][unit["source"] - 1]["chunkId"] == unit["chunkId"]
+    assert all(call.kwargs.get("document_ids") == [doc_id] for call in retrieve.await_args_list)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("has_second_subject", [False, True])
+async def test_named_comparison_requires_evidence_for_both_subjects(client, account, monkeypatch, has_second_subject):
+    headers, sessions = account
+    solar = "Solar energy is energy from sunlight. Solar panels use sunlight to generate electricity."
+    wind = "Wind energy is energy from moving air. Moving air turns the turbine blades."
+    doc_id = str(uuid.uuid4())
+    sources = [SourceChunk("solar", solar, .9, doc_id, "energy.pdf", 1, heading_path=("Solar Energy",))]
+    if has_second_subject:
+        sources.append(SourceChunk("wind", wind, .9, doc_id, "energy.pdf", 2, heading_path=("Wind Energy",)))
+    monkeypatch.setattr(generation.service, "retrieve_evidence", AsyncMock(return_value=sources))
+    response = await client.post(f"/api/conversation/{sessions['student']}/messages", headers=headers,
+        json={"question": "Compare solar energy and wind energy", "answerMode": "original"})
+    assert response.status_code == 200, response.text
+    result = response.json()
+    assert result["abstained"] is (not has_second_subject)
+    assert [part["covered"] for part in result["evidenceSelection"]["questionPartCoverage"]] == [True, has_second_subject]
+    if has_second_subject:
+        assert "Solar energy is energy from sunlight." in result["answer"]
+        assert "Wind energy is energy from moving air." in result["answer"]
+        assert {s["chunkId"] for s in result["sources"]} == {"solar", "wind"}
+    else:
+        assert result["evidenceSelection"]["answerStatus"] == "insufficient_question_parts"
+        assert "Solar energy is energy from sunlight." not in result["answer"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("question", "fact", "answer_mode"), [
+    ("How many hex bolts are in stock?", "The warehouse has 8 hex bolts in stock.", "original"),
+    ("How many hex bolts are in stock?", "The warehouse has 8 hex bolts in stock.", "simple"),
+    ("What is the amount of lubricant for the blower?",
+     "The amount of lubricant for the blower is 2.5 mL under load.", "original"),
+    ("What is the amount of lubricant for the blower?",
+     "The amount of lubricant for the blower must not exceed 2.5 mL under load.", "original"),
+    ("What is the correction amount for the sensor?",
+     "The correction amount for the sensor is −2.5 mL under load.", "original"),
+])
+async def test_direct_text_quantity_selects_only_the_intact_numeric_fact(
+    client, account, monkeypatch, question, fact, answer_mode,
+):
+    headers, sessions = account
+    content = "A shipment was checked on April 12. " + fact + " The warehouse has 20 washers."
+    source = SourceChunk("stock", content, .9, str(uuid.uuid4()), "stock.pdf", 4, heading_path=("Inventory",))
+    retrieve = AsyncMock(return_value=[source])
+    monkeypatch.setattr(generation.service, "retrieve_evidence", retrieve)
+
+    async def simplify(messages, **kwargs):
+        assert answer_mode == "simple"
+        spans = json.loads(messages[-1]["content"])["passages"]
+        assert [span["text"] for span in spans if span["kind"] == "source_span"] == [fact]
+        yield ProviderDelta(text=json.dumps({str(span["id"]): fact.replace("in stock", "on hand")
+            for span in spans if span["kind"] == "source_span"}), model="test-provider")
+        yield ProviderDelta(done=True, model="test-provider", finish_reason="stop")
+
+    monkeypatch.setattr(orchestration.service, "stream_answer", simplify)
+    response = await client.post(f"/api/conversation/{sessions['student']}/messages", headers=headers,
+        json={"question": question, "answerMode": answer_mode, "documentIds": [source.document_id]})
+    assert response.status_code == 200, response.text
+    result = response.json()
+    assert not result["abstained"]
+    assert fact in result["originalAnswer"]
+    assert (fact.replace("in stock", "on hand") if answer_mode == "simple" else fact) in result["answer"]
+    assert "April 12" not in result["originalAnswer"] and "20 washers" not in result["originalAnswer"]
+    unit, = [u for u in result["evidenceSelection"]["units"] if u["kind"] == "source_span"]
+    assert content[unit["start"]:unit["end"]] == unit["text"] == fact
+    assert result["sources"][unit["source"] - 1]["documentId"] == source.document_id
+    assert all(call.kwargs.get("document_ids") == [source.document_id] for call in retrieve.await_args_list)
+
+
+@pytest.mark.asyncio
+async def test_direct_text_quantity_marks_disagreeing_counts_unavailable(client, account, monkeypatch):
+    headers, sessions = account
+    sources = [SourceChunk(str(count), f"The warehouse has {count} hex bolts in stock.", .9, str(uuid.uuid4()),
+                           f"stock-{count}.pdf", 1, heading_path=("Inventory",)) for count in (8, 24)]
+    monkeypatch.setattr(generation.service, "retrieve_evidence", AsyncMock(return_value=sources))
+    response = await client.post(f"/api/conversation/{sessions['student']}/messages", headers=headers,
+        json={"question": "How many hex bolts are in stock?", "answerMode": "original"})
+    assert response.status_code == 200, response.text
+    result = response.json()
+    assert result["abstained"]
+    assert result["evidenceSelection"]["answerStatus"] == "insufficient_text_quantity"
+    assert "8 hex bolts" not in result["answer"] and "24 hex bolts" not in result["answer"]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("failure", ["malformed", "unsupported", "unavailable"])
 async def test_simple_failure_returns_original_without_streaming_bad_draft(client, account, monkeypatch, failure):
     headers, sessions = account

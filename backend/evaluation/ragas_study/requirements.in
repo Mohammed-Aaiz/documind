@@ -1,0 +1,3 @@
+# Candidate isolated environment; resolve and lock transitive packages after
+# sufficient disk space and a successful installation/compatibility check.
+ragas==0.4.4

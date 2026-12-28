@@ -92,11 +92,68 @@ async def test_route_selects_index_execution_and_preserves_metadata(
 @pytest.mark.asyncio
 async def test_graph_prediction_with_no_entity_match_gets_dense_rescue(db_session, monkeypatch):
     calls = patch_paths(monkeypatch, "graph", graph_has_match=False)
-    evidence = await service.retrieve_evidence(db_session, "owner", "How is Alpha related to Gamma?", query_routing=True)
+    evidence = await service.retrieve_evidence(db_session, "owner", "Explain the connections around Alpha", query_routing=True)
     assert calls == {"dense": 1, "graph": 1, "router": 1}
     assert evidence.routing["denseRescue"] is True
     assert evidence.knowledge_graph_status == "available_no_match"
     assert [chunk.chunk_id for chunk in evidence] == ["dense-1"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scoped", [False, True])
+@pytest.mark.parametrize("complete_chain", [False, True])
+async def test_explicit_chain_uses_graph_and_preserves_all_sources_through_expansion(
+    db_session, monkeypatch, scoped, complete_chain,
+):
+    from dataclasses import replace
+    from unittest.mock import AsyncMock
+    from generation import topic_context
+
+    owner_id = str(uuid4())
+    doc_id = str(uuid4())
+    semantic = replace(dense_chunk(), document_id=doc_id)
+    path = "Alpha supports Bridge Bridge redirects Relay Relay powers Omega"
+    graph_sources = [
+        replace(graph_candidate(), chunk_id=f"relation-{hop}", document_id=doc_id, page=hop,
+                content=quote, evidence_quote=quote, hops=hop, graph_path=path, complete_chain=True)
+        for hop, quote in enumerate(("Alpha supports Bridge.", "Bridge redirects Relay.", "Relay powers Omega."), 1)
+    ]
+
+    async def graph(*args, **kwargs):
+        assert kwargs["max_candidates"] >= len(graph_sources)
+        assert kwargs.get("document_ids") == ([doc_id] if scoped else None)
+        assert kwargs["require_complete_path"] is True
+        return graph_sources if complete_chain else []
+
+    monkeypatch.setattr(graph_service, "knowledge_graph_status", AsyncMock(return_value="available"))
+    monkeypatch.setattr(graph_service, "retrieve_knowledge_graph_candidates", graph)
+    monkeypatch.setattr(query_router, "route_query", AsyncMock(return_value=RoutingDecision(
+        "semantic", "classified query", "llm",
+    )))
+    monkeypatch.setattr(rag, "retrieve_hybrid_chunks", AsyncMock(return_value=[semantic]))
+    monkeypatch.setattr(rag, "dual_path_enabled", lambda: False)
+    monkeypatch.setattr(rag, "table_evidence_enabled", lambda: False)
+    monkeypatch.setattr(reranking, "rerank_candidates", AsyncMock(return_value=([semantic], {})))
+    monkeypatch.setattr(topic_context, "add_named_topic_anchors", AsyncMock(return_value=[semantic]))
+    monkeypatch.setattr(topic_context, "expand_topic_context", AsyncMock(return_value=([semantic], {})))
+    monkeypatch.setattr(spatial_retrieval, "enrich_spatial_sources", AsyncMock(return_value=([semantic], "available")))
+
+    result = await service.retrieve_evidence(
+        db_session, owner_id, "How does Alpha connect to Omega through Bridge?",
+        top_k=1, query_routing=True, document_ids=[doc_id] if scoped else None,
+    )
+    if complete_chain:
+        sources = [item for item in result if item.knowledge_graph_complete_chain]
+        assert [item.chunk_id for item in sources] == [candidate.chunk_id for candidate in graph_sources]
+        assert [item.knowledge_graph_quote for item in sources] == [candidate.evidence_quote for candidate in graph_sources]
+        assert len({item.chunk_id for item in result}) == len(result)
+        assert result.routing["knowledgeGraphChainSources"] == 3
+        assert result.routing["knowledgeGraphChainStatus"] == "retrieved"
+    else:
+        assert result.knowledge_graph_status == "available_no_match"
+        assert result.routing["knowledgeGraphChainStatus"] == "no_complete_path"
+        assert result.routing["denseRescue"] is True
+        assert result == [semantic]
 
 
 @pytest.mark.asyncio

@@ -129,6 +129,31 @@ def _box(value: Any) -> list[float] | None:
     return box if box[0] < box[2] and box[1] < box[3] else None
 
 
+def _select_page_crops(regions: list[dict], limit: int) -> list[tuple[dict, list[float]]]:
+    candidates = []
+    for region in regions:
+        if isinstance(region, dict) and region.get("id") and (box := _box(region.get("bbox"))):
+            candidates.append((region, box))
+    priority = {"figure": 0, "image": 0, "table": 1, "caption": 2}
+    candidates.sort(key=lambda pair: priority.get(str(pair[0].get("kind")), 3))
+
+    # Reading order normally groups the left column first. Reserve one crop
+    # per observed column when the unallocated text budget can cover both.
+    visual_count = sum(str(region.get("kind")) in priority for region, _ in candidates)
+    if limit - visual_count < 2:
+        return candidates[:limit]
+    column_crops: dict[int, int] = {}
+    for index, (region, _) in enumerate(candidates[visual_count:], start=visual_count):
+        column = region.get("column")
+        if column in (0, 1):
+            column_crops.setdefault(column, index)
+    if len(column_crops) != 2:
+        return candidates[:limit]
+    reserved = set(column_crops.values())
+    selected = reserved | set([i for i in range(len(candidates)) if i not in reserved][:limit - 2])
+    return [candidate for index, candidate in enumerate(candidates) if index in selected]
+
+
 def encode_page_regions(page: Any, regions: list[dict], settings: Any) -> list[VisualPatch]:
     """Render a PDF page once (<=144 DPI), then encode <=8 bounded crops.
 
@@ -142,12 +167,8 @@ def encode_page_regions(page: Any, regions: list[dict], settings: Any) -> list[V
     identity = encoder_identity(settings)
     if not visual_model_status(settings)["available"]:
         raise VisualModelUnavailable("Local CLIP visual model is not provisioned.")
-    candidates = [(r, _box(r.get("bbox"))) for r in regions if isinstance(r, dict)]
-    candidates = [(r, b) for r, b in candidates if b is not None and r.get("id")]
-    priority = {"figure": 0, "image": 0, "table": 1, "caption": 2}
-    candidates.sort(key=lambda pair: priority.get(str(pair[0].get("kind")), 3))
     region_limit = max(1, min(MAX_REGIONS, int(getattr(settings, "visual_max_regions_per_page", 8))))
-    candidates = candidates[:region_limit]
+    candidates = _select_page_crops(regions, region_limit)
     if not candidates:
         return []
     width, height = float(page.rect.width), float(page.rect.height)

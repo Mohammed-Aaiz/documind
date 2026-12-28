@@ -262,8 +262,10 @@ async def stream_with_memory(db: Any, *, user_id: str, session_id: str, question
     from generation.service import retrieve_evidence, verified_supported_claims
     from generation.diagnostic_capture import enabled, record, sources as diagnostic_sources
     from generation.visual_quantities import (
-        has_text_quantity, is_image_evidence, quantity_request, resolve_visual_quantity, unavailable_visual_quantity,
+        assemble_text_quantity, has_text_quantity, is_image_evidence, is_tabular_quantity_evidence, quantity_request,
+        resolve_visual_quantity, unavailable_visual_quantity,
     )
+    from graph.service import requested_knowledge_graph_path
 
     if answer_mode not in ("original", "simple"):
         raise ValueError("answerMode must be original or simple.")
@@ -286,7 +288,8 @@ async def stream_with_memory(db: Any, *, user_id: str, session_id: str, question
                marks=fmt.marks, top_k=top_k)
     student_answer = workspace == "student" and task in ("answer", "explain")
     diagram_requested = student_answer and asks_for_diagram(question)
-    visual_request = quantity_request(question)
+    # A named path is the task even if an entity name also has quantity cues.
+    visual_request = None if requested_knowledge_graph_path(query) else quantity_request(question)
     status = ({"provider": "source", "model": "source-assembly-v1", "hosted": False}
               if answer_mode == "original" or (visual_request and visual_request.explicit) else provider_status(settings))
     yield {"event": "meta", "data": {"provider": status["provider"], "model": status["model"],
@@ -294,6 +297,7 @@ async def stream_with_memory(db: Any, *, user_id: str, session_id: str, question
         "workspace": workspace, "provisional": True}}
     retrieval_started = time.perf_counter()
     visual_answer = None
+    text_quantity_answer = None
     if visual_request is not None and visual_request.explicit:
         try:
             async with db.begin_nested():
@@ -310,7 +314,18 @@ async def stream_with_memory(db: Any, *, user_id: str, session_id: str, question
         spatial_status = getattr(chunks, "spatial_status", "not_reported")
         if visual_request:
             text_chunks = [chunk for chunk in chunks if not is_image_evidence(chunk)]
-            if has_text_quantity(text_chunks, visual_request):
+            text_quantity_answer = assemble_text_quantity(
+                question, text_chunks, fmt.marks if workspace == "student" else 15,
+            )
+            unlinked = (text_quantity_answer is not None
+                        and text_quantity_answer.selection.get("textQuantityReason") == "unlinked")
+            if unlinked and has_text_quantity(
+                [chunk for chunk in text_chunks if is_tabular_quantity_evidence(chunk)], visual_request,
+            ):
+                # A structured table can answer even when prose mentions an
+                # unrelated number. Preserve table-based answer assembly.
+                text_quantity_answer, unlinked = None, False
+            if not unlinked and (text_quantity_answer is not None or has_text_quantity(text_chunks, visual_request)):
                 chunks = text_chunks
             else:
                 try:
@@ -368,7 +383,9 @@ async def stream_with_memory(db: Any, *, user_id: str, session_id: str, question
     elif chunks:
         from generation.simplification import check_simplification, simplification_messages
         from generation.source_answers import assemble_source_answer
-        assembled = assemble_source_answer(query, chunks, fmt.marks if workspace == "student" else 15)
+        assembled = text_quantity_answer if text_quantity_answer is not None else assemble_source_answer(
+            query, chunks, fmt.marks if workspace == "student" else 15,
+        )
         sources, blocks = assembled.sources, assembled.blocks
         learned_visual = any(getattr(source, "evidence_kind", "") == "visual_patch" for source in sources)
         original_answer = answer = assembled.answer
@@ -440,12 +457,20 @@ async def stream_with_memory(db: Any, *, user_id: str, session_id: str, question
             answer = "I couldn't check image quantities right now. Try again."
         else:
             answer = "I couldn't read a reliable quantity or count from the selected source image."
+    elif evidence_selection.get("answerStatus") == "insufficient_text_quantity":
+        answer = ("The retrieved passages give different quantities. Could you specify which time, location, or version you mean?"
+                  if evidence_selection.get("textQuantityReason") == "conflicting" else
+                  "I couldn't find a number that the retrieved passages identify as the requested quantity.")
     elif abstained:
         answer = "I don't have enough supported evidence to answer this reliably. Try a more specific question or add relevant documents."
     if graph_rag_status == "unavailable":
         warnings.append("Entity-relation graph retrieval was unavailable; this answer used the available dense and document-structure evidence only.")
     elif graph_rag_status == "available_no_match":
-        warnings.append("No exact query-entity match was found in the entity-relation graph; dense and document-structure evidence was used.")
+        warnings.append(
+            "The graph search did not find a complete source-supported path. Text retrieval supplied the available evidence."
+            if routing.get("knowledgeGraphChainStatus") == "no_complete_path"
+            else "No matching graph evidence was found. Text retrieval supplied the available evidence."
+        )
     elif graph_rag_status == "pending":
         warnings.append("Entity-relation extraction is still pending for this account's documents; dense and document-structure evidence was used.")
     elif graph_rag_status == "empty":

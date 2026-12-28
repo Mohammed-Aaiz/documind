@@ -107,6 +107,64 @@ def test_short_retrieved_passage_with_only_generic_overlap_is_not_an_answer():
     assert source.content not in selected_text(result)
 
 
+@pytest.mark.parametrize("question", [
+    "What is wind energy?",
+    "With neat diagram what is wind energy?",
+    "What is wind energy with a neat diagram?",
+])
+def test_wind_definition_leads_without_page_headers_or_full_procedure(question):
+    root = ("CONVERSION\nWind Energy",)
+    definition = ("Wind energy is a form of renewable energy harnessed from the movement of air (wind)\n"
+                  "using mechanical systems like wind turbines or windmills.")
+    working = "Wind strikes the blades and causes the rotor to rotate."
+    sources = [
+        replace(chunk("title", root[0], root), element_type="heading"),
+        chunk("definition", definition + " It is clean and sustainable.", root),
+        replace(chunk("running", "MODULE 4", root), element_type="heading"),
+        replace(chunk("working", working, root + ("Working steps",)), page=2),
+    ]
+    result = assemble_source_answer(question, sources, 10)
+
+    units = result.selection["units"]
+    prose = [unit["text"] for unit in units if unit["kind"] == "source_span"]
+    assert result.answer and prose[0] == definition
+    assert working not in prose
+    assert "MODULE 4" not in result.answer and "CONVERSION" not in result.answer
+    originals = {source.chunk_id: source.content for source in sources}
+    assert all(originals[unit["chunkId"]][unit["start"]:unit["end"]] == unit["text"] for unit in units)
+
+
+def test_wind_definition_with_diagram_keeps_both_native_type_names_and_source_evidence():
+    root = ("CONVERSION\nWind Energy",)
+    definition = "Wind energy is renewable energy captured from moving air using turbines."
+    principle = "The basic working principle is the conversion of wind energy → mechanical energy → electrical energy."
+    procedure = "Wind strikes the blades. The lift force causes the blades and rotor to rotate."
+    hawt = "Horizontal Axis Wind Turbines (HAWT)"
+    vawt = "Vertical Axis Wind Turbines (VAWT)"
+    source_figure = {"id": "wind-diagram", "kind": "figure", "bbox": [.1, .3, .9, .7],
+                     "associatedText": f"{hawt} diagram showing the wind energy turbine."}
+    inputs = [
+        replace(chunk("title", root[0], root), element_type="heading"),
+        replace(chunk("definition", definition, root), spatial_regions=[source_figure]),
+        chunk("principle", principle, root),
+        chunk("hawt", hawt + " : Most common, with rotor blades facing the wind.", root),
+        chunk("procedure", procedure, root),
+        replace(chunk("page-banner", "MODULE 4", root), element_type="heading"),
+        chunk("vawt", "CONVERSION\n" + vawt + " : Less common, with blades perpendicular to the ground.", root),
+    ]
+    sources = [replace(source, chunk_index=i, topic_context_id="wind", topic_context_kind="focused_section")
+               for i, source in enumerate(inputs)]
+    result = assemble_source_answer("With neat diagram what is wind energy?", sources, 10)
+
+    assert definition in result.answer and principle in result.answer
+    assert hawt in result.answer and vawt in result.answer
+    assert procedure not in result.answer and "MODULE 4" not in result.answer and "CONVERSION" not in result.answer
+    assert any(source_figure in (source.spatial_regions or []) for source in result.sources)
+    originals = {source.chunk_id: source.content for source in sources}
+    assert all(originals[unit["chunkId"]][unit["start"]:unit["end"]] == unit["text"]
+               for unit in result.selection["units"])
+
+
 @pytest.mark.parametrize("marks", [5, 10])
 def test_generic_types_container_does_not_hide_learning_types(marks):
     root = ("Machine Learning",)
@@ -288,6 +346,40 @@ def test_late_graph_quote_is_selected_only_when_source_supported(quote_is_suppor
         retained = next(source for source in result.sources if source.chunk_id == late.chunk_id)
         assert retained.retrieval_path == RETRIEVAL_KNOWLEDGE_GRAPH
         assert retained.knowledge_graph_quote == quote
+
+
+@pytest.mark.parametrize("chain_status", ["complete", "invalid_source", "length_limit"])
+def test_explicit_graph_chain_keeps_verbatim_evidence_across_unrelated_headings(chain_status):
+    quote1 = "Alpha supplies Bridge.\nBridge transfers power to Relay."
+    if chain_status == "length_limit":
+        quote1 += " " + " ".join(f"Reading {index} is distinct." for index in range(40))
+    quote2 = "Relay drives Omega."
+    graph_path = "Alpha supplies Bridge transfers power to Relay drives Omega"
+    sources = [
+        replace(chunk("first-two-hops", "Supply notes. " + quote1 + " End of notes.", ("Supply",)),
+                page=9, knowledge_graph_path=graph_path, knowledge_graph_hops=2,
+                knowledge_graph_quote=quote1, knowledge_graph_complete_chain=True),
+        replace(chunk("last-hop", "Operation. " + quote2 + " End of notes.", ("Actuators",)),
+                page=2, knowledge_graph_path=graph_path, knowledge_graph_hops=3,
+                knowledge_graph_quote="An unsupported statement." if chain_status == "invalid_source" else quote2,
+                knowledge_graph_complete_chain=True),
+        chunk("distractor", "Alpha bypasses Omega in maintenance mode.", ("Alpha",)),
+    ]
+    result = assemble_source_answer("How does Alpha connect to Omega through Bridge?", sources, 5)
+
+    assert result.selection["knowledgeGraphChainStatus"] == chain_status
+    if chain_status != "complete":
+        assert not result.answer
+        assert not result.selection["units"]
+        return
+
+    assert result.answer
+    assert [source.chunk_id for source in result.sources] == ["first-two-hops", "last-hop"]
+    units = result.selection["units"]
+    assert [unit["text"] for unit in units] == [quote1, quote2]
+    for unit, source in zip(units, sources):
+        assert unit["chunkId"] == source.chunk_id
+        assert source.content[unit["start"]:unit["end"]] == unit["text"]
 
 
 def test_wind_explanation_reserves_space_for_both_types_at_each_mark_depth():

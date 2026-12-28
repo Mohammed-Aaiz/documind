@@ -67,6 +67,43 @@ def test_real_pdf_crops_preserve_pixels_caption_geometry_and_bounded_batches(tmp
     assert all(math.isclose(sum(v*v for v in p.embedding), 1, abs_tol=1e-5) for p in patches)
 
 
+def test_visual_index_reserves_a_pixel_crop_for_each_observed_text_column(tmp_path, monkeypatch):
+    pixels = []
+
+    class Processor:
+        def __call__(self, *, images, return_tensors):
+            pixels.extend(image.getpixel((image.width // 2, image.height // 2)) for image in images)
+            return {"count": len(images)}
+
+    class Model:
+        def get_image_features(self, count):
+            return torch.ones((count, 512))
+
+    monkeypatch.setattr(visual, "visual_model_status", lambda _: {"available": True})
+    monkeypatch.setattr(visual, "_load_encoder", lambda *_: (Model(), Processor()))
+    config = settings(tmp_path, visual_render_dpi=72, visual_max_regions_per_page=4)
+    regions = [{"id": "chart", "kind": "figure", "bbox": [0, 0, .5, .2]},
+               {"id": "table", "kind": "table", "bbox": [.5, 0, 1, .2]}]
+    regions.extend({"id": f"left-{index}", "kind": "text", "column": 0,
+                    "bbox": [0, .2 + index * .2, .5, .4 + index * .2], "text": f"Left {index}"}
+                   for index in range(3))
+    regions.append({"id": "right", "kind": "text", "column": 1,
+                    "bbox": [.5, .2, 1, .4], "text": "Right column"})
+    with fitz.open() as pdf:
+        page = pdf.new_page(width=200, height=100)
+        page.draw_rect(fitz.Rect(0, 0, 100, 100), color=None, fill=(1, 0, 0))
+        page.draw_rect(fitz.Rect(100, 0, 200, 100), color=None, fill=(0, 0, 1))
+        patches = visual.encode_page_regions(page, regions, config)
+
+    by_id = {patch.region_id: (patch, color) for patch, color in zip(patches, pixels)}
+    assert set(by_id) == {"chart", "table", "left-0", "right"}
+    assert by_id["left-0"][1] == (255, 0, 0)
+    right, right_pixel = by_id["right"]
+    assert right_pixel == (0, 0, 255)
+    assert right.bbox == [.5, .2, 1, .4]
+    assert right.ocr_text == "Right column"
+
+
 @pytest.mark.parametrize("features", [torch.ones((1, 384)), torch.zeros((1, 512)), torch.full((1, 512), float("nan"))])
 def test_invalid_encoder_vectors_are_never_accepted(features):
     with pytest.raises(visual.VisualModelUnavailable):

@@ -5,7 +5,7 @@ import pytest
 
 from chat.rag import SourceChunk
 from documents.models import DocumentPageExtraction
-from generation.spatial_retrieval import enrich_spatial_sources, select_spatial_regions
+from generation.spatial_retrieval import enrich_spatial_sources, is_spatial_query, select_spatial_regions
 from tests.fixtures.graph_data import create_document_with_chunks
 
 
@@ -14,6 +14,15 @@ def layout(text="Figure 1. Calibration reference rig"):
         {"id": "figure", "kind": "figure", "bbox": [.1, .1, .9, .5], "text": "", "reading_order": 0},
         {"id": "caption", "kind": "text", "bbox": [.1, .52, .9, .57], "text": text, "reading_order": 1, "caption_for": "figure"},
     ]}
+
+
+@pytest.mark.parametrize("question, expected", [
+    ("What does the line graph show?", True),
+    ("Which group is isolated in the scatterplot?", True),
+    ("How does Alpha connect to Beta in the knowledge graph?", False),
+])
+def test_plot_cues_activate_visual_discovery_without_treating_every_graph_as_a_plot(question, expected):
+    assert is_spatial_query(question) is expected
 
 
 def test_region_selection_keeps_measured_boxes_and_caption_link():
@@ -125,3 +134,25 @@ async def test_learned_crop_geometry_is_not_replaced_by_nearby_layout_regions(db
     enriched, _ = await enrich_spatial_sources(db_session, str(owner.id), "Which figure is below?", [source])
     assert enriched[0].spatial_regions == original
     assert enriched[0].content == "Exact crop caption"
+
+
+@pytest.mark.asyncio
+async def test_learned_crop_inherits_reading_order_from_its_own_region(db_session, create_test_user):
+    owner = await create_test_user(email="patch-reading-order@example.com")
+    document, _ = await create_document_with_chunks(db_session, owner.id, chunks=[])
+    data = layout()
+    data["regions"].append({"id": "right", "bbox": [.55, .1, .9, .3], "text": "Layout text",
+                            "kind": "text", "column": 1, "reading_order": 4})
+    db_session.add(DocumentPageExtraction(document_id=document.id, page_number=1,
+        method="native", spatial_layout=data))
+    await db_session.flush()
+    crop = {"id": "right", "bbox": [.54, .11, .88, .31], "text": "Exact crop text",
+            "visual_embedding": True, "encoder_model": "clip512:fixture"}
+    source = SourceChunk("visual:right", "Exact crop text", .8, str(document.id), "columns.pdf", 1,
+        evidence_kind="visual_patch", retrieval_path="visual_spatial", spatial_regions=[crop])
+
+    enriched, status = await enrich_spatial_sources(db_session, str(owner.id), "What is in the right column?", [source])
+
+    assert status == "available"
+    assert enriched[0].spatial_regions == [{**crop, "reading_order": 4, "column": 1}]
+    assert enriched[0].content == source.content

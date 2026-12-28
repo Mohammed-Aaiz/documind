@@ -1,14 +1,11 @@
-"""Document-native structural graph: construction and traversal.
+"""Document structure and source-backed entity graph traversal.
 
-What this is
-------------
-Edges are **derived from the document's own structure** — reading order, page
+Document structure
+------------------
+Structural edges are **derived from the document's own structure** — reading order, page
 number and heading path — at ingestion time, and stored as ordinary relational
-rows.  It is a *structure* graph, not a knowledge graph:
-
-* no language model extracts triples,
-* no external graph database is required,
-* no entity resolution or semantic edge inference happens anywhere.
+rows. This graph is separate from the entity relationships extracted at ingestion.
+Both use the existing relational store.
 
 Relations and weights
 ---------------------
@@ -36,18 +33,22 @@ Isolation
 Every traversal statement joins ``edge -> chunk -> document`` and filters on
 ``documents.user_id``; ownership is never taken from the caller's chunk ids.
 A user can therefore only ever traverse their own graph, and cross-document
-expansion is impossible because edges are per-document (``document_id``).
+expansion of structural edges is impossible because they are per-document.
+Entity traversal may follow quote-backed relationships across owned documents
+within the request's document scope.
 """
 
 from __future__ import annotations
 
 import logging
 import re
+import unicodedata
 import uuid
-from dataclasses import dataclass, field
-from typing import Iterable, Sequence
+from collections import deque
+from dataclasses import dataclass, field, replace
+from typing import Iterable, NamedTuple, Sequence
 
-from sqlalchemy import Text, cast, delete, func, or_, select
+from sqlalchemy import Text, case, cast, delete, func, or_, select
 from sqlalchemy.orm import aliased
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -252,6 +253,113 @@ class KnowledgeGraphCandidate:
     evidence_quote: str
     graph_path: str
     hops: int
+    complete_chain: bool = False
+
+
+class _RequestedKnowledgeGraphPath(NamedTuple):
+    source: str
+    target: str
+    via: str | None
+
+
+_KG_PATH_REQUESTS = tuple(re.compile(pattern, re.IGNORECASE) for pattern in (
+    r"(?:please\s+)?(?:(?:explain|show(?: me)?|describe|trace)\s+)?how\s+"
+    r"(?:(?:does|do|did|is|are|can|could)\s+)?(?:the\s+)?"
+    r"(?P<source>.+?)\s+(?:connect(?:s|ed)?|relat(?:e|es|ed)|link(?:s|ed)?)\s+to\s+"
+    r"(?:the\s+)?(?P<target>.+?)(?:\s+(?:through|via)\s+(?:the\s+)?(?P<via>.+))?",
+    r"(?:please\s+)?(?:(?:explain|show(?: me)?|describe)\s+(?:the\s+)?|what\s+is\s+the\s+)?"
+    r"(?:relationship|connection|link|path)\s+between\s+(?:the\s+)?(?P<source>.+?)\s+and\s+"
+    r"(?:the\s+)?(?P<target>.+?)(?:\s+(?:through|via)\s+(?:the\s+)?(?P<via>.+))?",
+    r"(?:please\s+)?(?:trace|show(?: me)?|find)\s+(?:the\s+)?"
+    r"path\s+from\s+(?:the\s+)?(?P<source>.+?)\s+to\s+(?:the\s+)?(?P<target>.+?)"
+    r"(?:\s+(?:through|via)\s+(?:the\s+)?(?P<via>.+))?",
+))
+
+
+def _kg_normalize(value: str) -> str:
+    return " ".join(re.findall(r"[\w]+", unicodedata.normalize("NFKC", value).casefold()))
+
+
+def requested_knowledge_graph_path(query: str) -> _RequestedKnowledgeGraphPath | None:
+    """Recognize an explicit connection request without guessing entity names."""
+    text = " ".join(query.split()).rstrip("?!.")
+    if not text or len(text) > 2000:
+        return None
+    for pattern in _KG_PATH_REQUESTS:
+        match = pattern.fullmatch(text)
+        if match is None:
+            continue
+        parts = match.groupdict()
+        if any(value and len(value) > 160 for value in parts.values()):
+            return None
+        source, target = (_kg_normalize(parts[key]) for key in ("source", "target"))
+        via = _kg_normalize(parts["via"]) if parts["via"] else None
+        if source and target and (parts["via"] is None or via):
+            return _RequestedKnowledgeGraphPath(source, target, via)
+    return None
+
+
+def _kg_quote_names_entity(quote: str, entity: str) -> bool:
+    # An exact source quote containing “data” cannot support an entity named A.
+    normalized = _kg_normalize(entity)
+    if len(normalized) == 1 and entity.isupper():
+        return entity in _KG_QUERY_TOKEN.findall(quote)
+    return bool(normalized and f" {normalized} " in f" {_kg_normalize(quote)} ")
+
+
+def _complete_knowledge_graph_path(
+    edges: dict[str, dict[str, tuple[KnowledgeGraphCandidate, str, str]]],
+    source: str,
+    target: str,
+    via: str | None,
+    source_name: str,
+    *,
+    max_hops: int,
+    max_candidates: int,
+) -> list[KnowledgeGraphCandidate]:
+    """Find a simple path and package every source passage supporting it."""
+    if source == target or via in (source, target):
+        return []
+    queue = deque([((source,), (source_name,), ())])
+    while queue:
+        nodes, labels, steps = queue.popleft()
+        choices = edges.get(nodes[-1], {})
+        if target in choices and (via is None or via in nodes):
+            candidate, predicate, name = choices[target]
+            sources = _complete_path_sources((*steps, candidate), " ".join((*labels, predicate, name)))
+            if len(sources) <= max_candidates:
+                return sources
+        # With at most three hops, the queue holds at most two intermediate
+        # nodes per path. The last hop is a direct adjacency lookup.
+        if len(steps) + 1 >= max_hops:
+            continue
+        for neighbor, (candidate, predicate, name) in choices.items():
+            if neighbor != target and neighbor not in nodes:
+                if via is not None and via not in nodes and neighbor != via and len(steps) + 2 >= max_hops:
+                    continue
+                queue.append(((*nodes, neighbor), (*labels, predicate, name), (*steps, candidate)))
+    return []
+
+
+def _complete_path_sources(
+    path: tuple[KnowledgeGraphCandidate, ...], trail: str,
+) -> list[KnowledgeGraphCandidate]:
+    by_chunk: dict[str, list[KnowledgeGraphCandidate]] = {}
+    for candidate in path:
+        by_chunk.setdefault(candidate.chunk_id, []).append(candidate)
+
+    sources = []
+    for matches in by_chunk.values():
+        first = matches[0]
+        # Source preservation requires one contiguous excerpt. If one chunk
+        # supplies several edges, enclose every supporting quote verbatim.
+        offsets = [(first.content.index(edge.evidence_quote), len(edge.evidence_quote))
+                   for edge in matches]
+        quote = first.content[min(start for start, _ in offsets):
+                              max(start + length for start, length in offsets)]
+        sources.append(replace(first, graph_path=trail, hops=len(path),
+                               evidence_quote=quote, complete_chain=True))
+    return sources
 
 
 _KG_QUERY_STOPWORDS = frozenset(
@@ -297,6 +405,7 @@ async def retrieve_knowledge_graph_candidates(
     max_nodes: int = 48,
     max_candidates: int = 8,
     document_ids: Sequence[str] | None = None,
+    require_complete_path: bool = False,
 ) -> list[KnowledgeGraphCandidate]:
     """Retrieve source chunks reached through factual entity relations.
 
@@ -304,6 +413,9 @@ async def retrieve_knowledge_graph_candidates(
     canonical entity IDs bridge exact matches across that owner's documents.
     Every relation, mention, source chunk, and document is filtered by the
     authenticated owner. Traversal is bidirectional and capped at three hops.
+    When complete-path retrieval is requested, a recognized endpoint request
+    returns only a complete path with all supporting chunks within the source
+    budget. Generic discovery returns nearby edges.
 
     An empty graph returns no candidates. Database failures propagate so the
     calling retrieval layer can preserve the dense/structural fallback and
@@ -318,19 +430,24 @@ async def retrieve_knowledge_graph_candidates(
     owner = _as_uuid(user_id)
     max_hops = min(int(max_hops), 3)
     max_nodes = max(1, min(int(max_nodes), 48))
-    phrases = _kg_query_phrases(query)
+    requested = requested_knowledge_graph_path(query) if require_complete_path else None
+    if require_complete_path and requested is None:
+        return []
+    required_names = tuple(name for name in requested if name) if requested else ()
+    if requested and (len(required_names) != len(set(required_names)) or max_nodes < len(required_names)):
+        return []
+    phrases = required_names if requested else _kg_query_phrases(query)
     if not phrases:
         return []
 
     seed_stmt = (
-        select(KnowledgeGraphEntity.id, KnowledgeGraphEntity.name)
+        select(KnowledgeGraphEntity.id, KnowledgeGraphEntity.name, KnowledgeGraphEntity.normalized_name)
         .where(KnowledgeGraphEntity.user_id == owner)
         .where(KnowledgeGraphEntity.normalized_name.in_(phrases))
         .order_by(
             func.length(KnowledgeGraphEntity.normalized_name).desc(),
             KnowledgeGraphEntity.normalized_name.asc(),
         )
-        .limit(max(1, min(int(max_seeds), 16)))
     )
     if selected is not None:
         scoped_mentions = select(KnowledgeGraphMention.entity_id).join(
@@ -338,18 +455,33 @@ async def retrieve_knowledge_graph_candidates(
             KnowledgeGraphMention.user_id == owner, Document.user_id == owner,
             Document.id.in_(selected))
         seed_stmt = seed_stmt.where(KnowledgeGraphEntity.id.in_(scoped_mentions))
+    # More rows than explicitly requested names indicates either ambiguity
+    # or a missing endpoint plus ambiguity. Both must fall back to text.
+    seed_stmt = seed_stmt.limit(len(required_names) + 1 if requested else max(1, min(int(max_seeds), 16)))
     seeds = (await db.execute(seed_stmt)).fetchall()
     if not seeds:
         return []
 
-    visited: dict[str, tuple[str, ...]] = {
-        str(row.id): (str(row.name),) for row in seeds
-    }
+    path_ids: dict[str, str] = {}
+    path_source_name = ""
+    path_target_id = path_via_id = None
+    path_edges: dict[str, dict[str, tuple[KnowledgeGraphCandidate, str, str]]] = {}
+    if requested:
+        path_ids = {str(row.normalized_name): str(row.id) for row in seeds}
+        if len(seeds) != len(required_names) or any(name not in path_ids for name in required_names):
+            return []
+        path_source_id = path_ids[requested.source]
+        path_target_id = path_ids[requested.target]
+        path_via_id = path_ids[requested.via] if requested.via is not None else None
+        path_source_name = next(str(row.name) for row in seeds if str(row.id) == path_source_id)
+        visited = {path_source_id: (path_source_name,)}
+    else:
+        visited = {str(row.id): (str(row.name),) for row in seeds}
     frontier = set(visited)
     evidence: dict[str, KnowledgeGraphCandidate] = {}
 
     for hop in range(1, max_hops + 1):
-        if not frontier or len(visited) >= max_nodes:
+        if not frontier or (not requested and len(visited) >= max_nodes):
             break
 
         subject = aliased(KnowledgeGraphMention)
@@ -412,9 +544,16 @@ async def retrieve_knowledge_graph_candidates(
                 subject_entity.id.in_(frontier)
                 | object_entity.id.in_(frontier)
             )
-            .order_by(KnowledgeGraphRelation.id.asc())
             .limit(128)
         )
+        if requested:
+            reaches_target = (subject_entity.id == path_target_id) | (object_entity.id == path_target_id)
+            priorities = [(reaches_target, 1)]
+            if path_via_id is not None:
+                reaches_via = (subject_entity.id == path_via_id) | (object_entity.id == path_via_id)
+                priorities.insert(0, (reaches_via, 0))
+            stmt = stmt.order_by(case(*priorities, else_=2))
+        stmt = stmt.order_by(KnowledgeGraphRelation.id.asc())
         if selected is not None:
             stmt = stmt.where(KnowledgeGraphRelation.document_id.in_(selected))
         rows = (await db.execute(stmt)).fetchall()
@@ -428,16 +567,25 @@ async def retrieve_knowledge_graph_candidates(
                 continue
             subject_id = str(row.subject_entity_id)
             object_id = str(row.object_entity_id)
+            subject_name = str(row.subject_name)
+            object_name = str(row.object_name)
+            if requested and (
+                subject_id == object_id
+                or not _kg_quote_names_entity(quote, subject_name)
+                or not _kg_quote_names_entity(quote, object_name)
+            ):
+                continue
             if subject_id in frontier:
                 anchor_id, neighbor_id = subject_id, object_id
-                path = visited[anchor_id] + (str(row.predicate), str(row.object_name))
+                path = visited[anchor_id] + (str(row.predicate), object_name)
             else:
                 anchor_id, neighbor_id = object_id, subject_id
-                path = visited[anchor_id] + (f"← {row.predicate}", str(row.subject_name))
+                path = visited[anchor_id] + (f"← {row.predicate}", subject_name)
 
             if neighbor_id not in visited and len(visited) < max_nodes:
                 visited[neighbor_id] = path
-                next_frontier.add(neighbor_id)
+                if neighbor_id != path_target_id:
+                    next_frontier.add(neighbor_id)
 
             chunk_id = str(row.chunk_id)
             candidate = KnowledgeGraphCandidate(
@@ -453,6 +601,13 @@ async def retrieve_knowledge_graph_candidates(
                 graph_path=" ".join(path),
                 hops=hop,
             )
+            if requested:
+                if subject_id in visited and object_id in visited:
+                    path_edges.setdefault(subject_id, {}).setdefault(
+                        object_id, (candidate, candidate.predicate, object_name))
+                    path_edges.setdefault(object_id, {}).setdefault(
+                        subject_id, (candidate, f"← {candidate.predicate}", subject_name))
+                continue
             previous = evidence.get(chunk_id)
             if previous is None or (candidate.hops, candidate.graph_path) < (
                 previous.hops,
@@ -460,6 +615,12 @@ async def retrieve_knowledge_graph_candidates(
             ):
                 evidence[chunk_id] = candidate
         frontier = next_frontier
+
+    if path_target_id is not None:
+        return _complete_knowledge_graph_path(
+            path_edges, path_source_id, path_target_id, path_via_id, path_source_name,
+            max_hops=max_hops, max_candidates=max(1, min(int(max_candidates), 16)),
+        )
 
     return sorted(
         evidence.values(),

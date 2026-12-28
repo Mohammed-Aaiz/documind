@@ -17,7 +17,7 @@ export function WorkspaceSidebar({ page, onNavigate, open, onClose }: { page: Pa
   }, [search, sessions]);
   return <>
     {open && <button className="dm-sidebar-scrim" aria-label="Close navigation" onClick={onClose} />}
-    <aside className={`dm-sidebar ${open ? 'is-open' : ''}`}>
+    <aside id="workspace-navigation" className={`dm-sidebar ${open ? 'is-open' : ''}`}>
       <button className="dm-brand" onClick={() => { onNavigate('workspace'); onClose(); }}><span className="dm-brand-symbol"><Icon name="auto_stories" /></span>DocuMind<span className="dm-brand-dot">.</span></button>
       <p className="dm-sidebar-label">YOUR SPACE</p>
       <div className="dm-mode-switch" aria-label="Workspace">

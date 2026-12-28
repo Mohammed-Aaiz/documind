@@ -6,6 +6,7 @@ import { VoiceStreamButton } from '../components/common/VoiceStreamButton';
 import { stopActiveTtsPlayback } from '../components/common/VoiceSpeakerButton';
 import { WORKSPACES } from '../features/workspace/config';
 import { SourceLibrary } from '../features/workspace/SourceLibrary';
+import { WorkspaceDivider } from '../features/workspace/WorkspaceDivider';
 import { AnswerThread } from '../features/workspace/AnswerThread';
 import { conversationMarkdown } from '../features/workspace/answerPresentation';
 import { Icon } from '../features/workspace/WorkspaceSidebar';
@@ -94,6 +95,7 @@ export const WorkspacePage: React.FC<{ onNavigate: (page: Page) => void }> = () 
       </div>
     </section>
     <div ref={libraryRef} id="source-library" className="dm-library-shell" aria-hidden={!libraryOpen}>
+      <WorkspaceDivider panel="sources" hidden={!libraryOpen} />
       {libraryState !== 'unopened' && <SourceLibrary scopeLocked={isSending || voiceActive} onClose={closeLibrary} />}
     </div>
   </div>;

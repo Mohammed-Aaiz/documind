@@ -150,6 +150,7 @@ class SourceChunk:
     chunk_index: int | None = None  # persisted document reading order when available
     # Request-time neural rank; cosine score remains a separate measurement.
     rerank_position: int | None = None
+    knowledge_graph_complete_chain: bool = False
 
 
 def coerce_heading_path(value: object) -> tuple[str, ...] | None:

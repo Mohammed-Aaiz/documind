@@ -24,6 +24,20 @@ _FORM_WORDS = frozenset("explain describe define discuss compare contrast evalua
 
 _DIAGRAM_FORMAT = re.compile(r"\b(?:with|using)\s+(?:(?:a|an|neat|labelled|labeled|clear)\s+){0,4}diagrams?\b", re.I)
 _EXPLAIN_SUBJECT = re.compile(r"\s*[,;:]?\s*(?:explain|describe)\s+(?:the\s+)?([\w-]+(?:\s+[\w-]+){0,5})[?.!]?\s*", re.I)
+_DEPENDENT_EXPLANATION = re.compile(
+    r"(?:explain|describe)\s+(?:the\s+)?(?P<topic>[\w-]+(?:\s+[\w-]+){0,5}?)"
+    r"(?:,\s*|\s+and\s+)(?P<details>(?:its|their)\s+.+)", re.I,
+)
+_EXPLAIN_PROCESS = re.compile(
+    r"(?:explain|describe)\s+(?:the\s+)?(?:working|operation|process)(?:\s+principle)?\s+of\s+"
+    r"(?:the\s+)?(?P<topic>[\w-]+(?:\s+[\w-]+){0,5}?)(?P<stages>\s+from\s+.+\s+to\s+.+)?", re.I,
+)
+_DEPENDENT_CATEGORY = re.compile(
+    r"(?:the\s+)?(?:\w+\s+)?(?:main\s+)?(?:types|forms|kinds|categories)\s+of\s+(.+)", re.I,
+)
+_DEFINITION_SUBJECT = re.compile(
+    r"(?:what\s+is|define)\s+(?:the\s+)?([\w-]+(?:\s+[\w-]+){0,5})", re.I,
+)
 _BROAD_TOPIC_TERMS = frozenset("energy power system technology process method resource design application conversion".split())
 _COUNT_WORDS = {name: i for i, name in enumerate(
     "one two three four five six seven eight nine ten eleven twelve".split(), 1
@@ -57,21 +71,62 @@ def example_subject(question: str) -> str | None:
 
 
 def explanation_subject(question: str) -> str | None:
-    """Find the standalone subject of a direct explanation, ignoring its drawing format."""
-    match = _EXPLAIN_SUBJECT.fullmatch(_DIAGRAM_FORMAT.sub(" ", question))
+    """Find a single named subject for a direct or same-subject explanation."""
+    cleaned = without_diagram_format(question)
+    dependent = _DEPENDENT_EXPLANATION.fullmatch(cleaned)
+    match = dependent or _EXPLAIN_PROCESS.fullmatch(cleaned) or _EXPLAIN_SUBJECT.fullmatch(cleaned)
     if not match:
         return None
     subject = match.group(1).strip().casefold()
     terms = _normalized_terms(subject)
     if terms & {"and", "or", "versus", "vs", "working", "principle", "difference", "diagram"}:
         return None
+    distinctive = terms - _BROAD_TOPIC_TERMS
+    if not distinctive:
+        return None
+    if dependent:
+        # A dependent clause can name the requested aspects of the same topic.
+        # Never turn a request for a second independent subject into one root.
+        for detail in re.split(r"\s*,\s*(?:and\s+)?|\s+and\s+", dependent["details"], flags=re.I):
+            if re.match(r"(?:its|their)\s+", detail, re.I):
+                continue
+            category = _DEPENDENT_CATEGORY.fullmatch(detail)
+            if not category or not distinctive & _normalized_terms(category[1]):
+                return None
+    return subject
+
+
+def definition_subject(question: str) -> str | None:
+    """Return the named subject of a direct definition request."""
+    match = _DEFINITION_SUBJECT.fullmatch(without_diagram_format(question))
+    if not match:
+        return None
+    subject = " ".join(match[1].casefold().split())
+    terms = _normalized_terms(subject)
+    if terms & {"and", "or", "versus", "vs", "this", "that", "these", "those", "it"}:
+        return None
     return subject if terms - _BROAD_TOPIC_TERMS else None
+
+
+def requests_process_stages(question: str) -> bool:
+    """Whether the question expressly asks for a sequence of stages."""
+    match = _EXPLAIN_PROCESS.fullmatch(without_diagram_format(question))
+    return bool(match and match["stages"])
+
+
+def without_diagram_format(question: str) -> str:
+    return _DIAGRAM_FORMAT.sub(" ", question).strip(" \t\r\n,:;.!?")
 
 
 def _heading_subject(label: str) -> str:
     # Some PDF running headers are split across two blocks and attach a bare
     # continuation word to the first real heading on the page.
     return " ".join(re.sub(r"^\s*conversion\s*\n", "", label, flags=re.I).casefold().split()).rstrip(": ")
+
+
+def _unlabelled_heading_subject(label: str) -> str:
+    """Recognize an exact section title when its source uses list numbering."""
+    return re.sub(r"^(?:\d{1,3}(?:\.\d{1,3})*[.)]\s+)", "", _heading_subject(label))
 
 
 _EXPLANATION_SECTION = text(r"""
@@ -183,14 +238,20 @@ ORDER BY c.priority,c.document_id,c.first_index,source.chunk_index,source.id
 
 
 _PARENTHESIZED_ALIAS = re.compile(r"\(([A-Z][A-Z0-9]{1,8})\)")
+_ALIAS_HEADING_WORDS = _FORM_WORDS | frozenset(
+    "types forms kinds classes categories features characteristics advantages disadvantages "
+    "benefits limitations applications components parts overview introduction steps procedure".split()
+)
 
 
 def _matches_alias_heading(label: str, aliases: dict[str, set[str]]) -> bool:
     for alias in aliases.keys() & _normalized_terms(label):
         expansion, parenthesis, _ = label.partition(f"({alias})")
-        # A bare abbreviation can continue a section. An explicitly expanded
-        # abbreviation must agree with the expansion observed in that section.
-        if not parenthesis or not expansion.strip() or expansion.strip() in aliases[alias]:
+        # An abbreviation can continue a section under an organizational
+        # heading. A different named variant sharing that abbreviation cannot.
+        if parenthesis and (not expansion.strip() or expansion.strip() in aliases[alias]):
+            return True
+        if not parenthesis and (_normalized_terms(label) - {alias} <= _ALIAS_HEADING_WORDS):
             return True
     return False
 
@@ -607,7 +668,7 @@ async def expand_topic_context(db, user_id: str, seeds: Sequence[SourceChunk], *
                                max_bytes: int = MAX_CONTEXT_BYTES) -> tuple[list[SourceChunk], dict]:
     """Fetch candidate sections in one database round trip, bounded by bytes."""
     ids, topic_paths, window_subjects = [], {}, {}
-    subject = explanation_subject(question)
+    subject = explanation_subject(question) or definition_subject(question)
     focus: tuple[str, str] | None = None
     for seed in seeds:
         if getattr(seed, "evidence_kind", "chunk") != "chunk":
@@ -617,7 +678,7 @@ async def expand_topic_context(db, user_id: str, seeds: Sequence[SourceChunk], *
             ids.append(identifier)
             path = coerce_heading_path(getattr(seed, "heading_path", None))
             if subject and focus is None:
-                anchor = next((label for label in (path or ()) if _heading_subject(label) == subject), None)
+                anchor = next((label for label in (path or ()) if _unlabelled_heading_subject(label) == subject), None)
                 if anchor:
                     focus = (identifier, anchor)
             selected = select_topic_heading_path(question, path)

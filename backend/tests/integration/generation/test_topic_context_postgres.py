@@ -152,7 +152,11 @@ def test_broad_topic_recovers_parent_details_without_adjacent_or_foreign_topics(
 
 
 @pytest.mark.asyncio
-async def test_diagram_overview_recovers_contiguous_subject_only_through_real_sql():
+@pytest.mark.parametrize("question", [
+    "With a neat diagram explain wind energy",
+    "With neat diagram what is wind energy?",
+])
+async def test_diagram_overview_recovers_contiguous_subject_only_through_real_sql(question):
     root = "CONVERSION\nWind Energy"
     banner = "[Date]\nWind, Tidal and Ocean Thermal Energy"
     rows = [
@@ -190,7 +194,7 @@ async def test_diagram_overview_recovers_contiguous_subject_only_through_real_sq
 
     expanded, _ = await expand_topic_context(
         FixtureDB(), OWNER, [source(rows[0]), source(rows[2])],
-        question="With a neat diagram explain wind energy",
+        question=question,
     )
     focused = [item for item in expanded if item.topic_context_kind == "focused_section"]
     assert [(item.page, item.content) for item in focused] == [
@@ -245,6 +249,118 @@ async def test_broad_topic_keeps_late_child_beyond_four_pages_without_crossing_b
     assert late in passages
     assert sum(len(line.split()) for line in original if line in passages) > 700
     assert distractor not in passages
+
+
+@pytest.mark.asyncio
+async def test_compound_15_mark_wind_explanation_recovers_both_types_from_the_topic():
+    from generation.source_answers import assemble_source_answer
+
+    root = "CONVERSION\nWind Energy"
+    banner = "[Date]\nWind, Tidal and Ocean Thermal Energy"
+    tidal = "Tidal generators use water currents, unlike wind energy systems that use moving air."
+    definition = "Wind energy is useful power captured from the movement of air."
+    conversion = "The basic working principle is the conversion of wind energy → mechanical energy → electrical energy."
+    horizontal = "Horizontal Axis Wind Turbines (HAWT)"
+    horizontal_body = "The rotor blades face the wind to turn a horizontally mounted shaft."
+    vertical = "Vertical Axis Wind Turbines (VAWT)"
+    vertical_body = "The blades rotate around a vertical shaft that can accept wind from different directions."
+    rows = [
+        chunk(0, [banner, "Tidal Energy"], tidal),
+        chunk(1, [root], root),
+        chunk(2, [root], definition),
+        chunk(3, [root, "Working principle"], conversion),
+        chunk(4, [root, horizontal], f"{horizontal}: {horizontal_body}"),
+        chunk(5, [banner], banner),
+        chunk(6, [root, vertical], f"CONVERSION\n{vertical}: {vertical_body}"),
+        chunk(7, ["Ocean Thermal Energy"], "Ocean Thermal Energy"),
+        chunk(8, ["Ocean Thermal Energy"], "A difference in ocean temperatures drives the cycle."),
+    ]
+    for row, page in zip(rows, [9, 10, 10, 10, 10, 11, 11, 12, 12]):
+        row["page"] = page
+    for index in (1, 4, 5, 6, 7):
+        rows[index]["element_type"] = "heading"
+
+    class FixtureDB:
+        @asynccontextmanager
+        async def begin_nested(self):
+            yield
+
+        async def execute(self, query, parameters):
+            records = execute_fixture_query(query, rows, DOCUMENTS, **parameters)
+            return SimpleNamespace(fetchall=lambda: records)
+
+    # The initial hits contain a higher-ranked comparison from the wrong
+    # section and one useful process sentence. Recovery supplies the rest.
+    seeds = [
+        SourceChunk(row["id"], row["content"], score, DOC, "energy.pdf",
+                    row["page"], heading_path=tuple(row["heading_path"]))
+        for row, score in ((rows[0], .9), (rows[3], .7))
+    ]
+    question = "Explain wind energy, its basic energy conversion, and the two main types of wind turbines."
+    sources, _ = await expand_topic_context(FixtureDB(), OWNER, seeds, question=question)
+    assert all("tidal" not in source.content.casefold() for source in sources)
+
+    result = assemble_source_answer(question, sources, 15)
+    assert result.selection["answerStatus"] == "source_answer"
+    assert result.selection["answerWordTarget"] == 170
+    assert all(expected in result.answer for expected in (
+        definition, conversion, horizontal, horizontal_body, vertical, vertical_body,
+    ))
+    assert "tidal" not in result.answer.casefold()
+    assert "Ocean Thermal" not in result.answer
+    for unit in result.selection["units"]:
+        source = result.sources[unit["source"] - 1]
+        assert isinstance(unit["start"], int) and isinstance(unit["end"], int)
+        assert source.content[unit["start"]:unit["end"]] == unit["text"]
+
+
+@pytest.mark.asyncio
+async def test_15_mark_process_recovers_numbered_topic_before_adjacent_cycle():
+    from generation.source_answers import assemble_source_answer
+
+    closed = "CONVERSION\n1. Closed-Cycle OTEC:"
+    open_cycle = "Open-Cycle OTEC:"
+    introduction = "The closed-cycle system circulates ammonia as its working fluid."
+    heating = "Heat from warm seawater vaporizes the ammonia into a high-pressure vapour."
+    electricity = "The vapour expands through a turbine and turns the generator to produce electricity."
+    condensation = "Cold deep seawater condenses the vapour so the fluid can circulate again."
+    open_body = "Warm seawater itself becomes the working fluid in the open cycle."
+    rows = [
+        dict(chunk(0, [closed], closed), element_type="heading"),
+        chunk(1, [closed], introduction),
+        dict(chunk(2, [closed, "Working procedure"], "Working procedure"), element_type="heading"),
+        chunk(3, [closed, "Working procedure"], f"1. Heating: {heating}"),
+        chunk(4, [closed, "Working procedure"], f"2. Generation: {electricity}"),
+        chunk(5, [closed, "Working procedure"], f"3. Condensation: {condensation}"),
+        dict(chunk(6, [open_cycle], open_cycle), element_type="heading"),
+        chunk(7, [open_cycle], open_body),
+    ]
+    for row, page in zip(rows, [20, 20, 20, 20, 20, 21, 21, 21]):
+        row["page"] = page
+
+    class FixtureDB:
+        @asynccontextmanager
+        async def begin_nested(self):
+            yield
+
+        async def execute(self, query, parameters):
+            records = execute_fixture_query(query, rows, DOCUMENTS, **parameters)
+            return SimpleNamespace(fetchall=lambda: records)
+
+    seeds = [
+        SourceChunk(row["id"], row["content"], score, DOC, "energy.pdf",
+                    row["page"], heading_path=tuple(row["heading_path"]))
+        for row, score in ((rows[7], .9), (rows[1], .8))
+    ]
+    question = ("Explain the working of closed-cycle OTEC from heating the working fluid "
+                "to generating electricity and condensing the fluid.")
+    sources, _ = await expand_topic_context(FixtureDB(), OWNER, seeds, question=question)
+    assert open_body not in [source.content for source in sources]
+
+    answer = assemble_source_answer(question, sources, 15).answer
+    assert all(step in answer for step in (heating, electricity, condensation))
+    assert answer.index(heating) < answer.index(electricity) < answer.index(condensation)
+    assert open_body not in answer
 
 
 @pytest.mark.asyncio

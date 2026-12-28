@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
+from decimal import Decimal
 from pathlib import Path
 import re
 from time import monotonic
@@ -15,7 +16,8 @@ from starlette.concurrency import run_in_threadpool
 
 from documents.models import Document, DocumentPageExtraction
 from generation.source_answers import SourceAnswer
-from generation.verification import content_tokens
+from generation.types import EvidenceBlock
+from generation.verification import content_tokens, split_sentences
 
 
 _IMAGE = re.compile(r"\b(?:image|picture|photo(?:graph)?|screenshot|fig(?:ure)?|diagram|chart|illustration|pictograph)s?\b", re.I)
@@ -186,6 +188,139 @@ def has_text_quantity(chunks: Sequence, request: QuantityRequest) -> bool:
             if not remaining:
                 return True
     return False
+
+
+_DIRECT_TEXT_QUANTITY = re.compile(
+    r"^(?:how\s+(?P<kind>many|much)\s+|what\s+(?:is|was)\s+(?:the\s+)?"
+    r"(?P<metric>(?:[\w-]+\s+){0,2}(?:number|quantity|count|amount))\s+(?:of|for)\s+)"
+    r"(?P<focus>.+)$", re.I,
+)
+_QUESTION_CONTEXT = re.compile(
+    r"\s+(?=are\b|is\b|were\b|was\b|do\b|does\b|did\b|can\b|will\b|should\b|"
+    r"in\b|at\b|for\b|under\b|above\b|below\b|during\b|before\b|after\b|per\b)", re.I,
+)
+_TEXT_MEASUREMENT = re.compile(
+    rf"(?<![\w.])(?P<number>{_NUMERIC})(?!\d|[.,]\d)"
+    rf"(?:\s*(?P<unit>°\s*[CFK]|{_UNIT})(?!\w))?(?!\w)", re.I,
+)
+_TEXT_LABEL = re.compile(
+    r"(?:\b(?:is|are|was|were|equals?|totals?|must\s+not\s+exceed)\b|[:=])\s*"
+    r"(?:\b(?:about|approximately|only|at least|at most|up to)\s+)?$", re.I,
+)
+_QUANTITY_DISTRACTOR = re.compile(
+    r"\b(?:january|february|march|april|may|june|july|august|september|october|november|december|"
+    r"jan\.?|feb\.?|mar\.?|apr\.?|jun\.?|jul\.?|aug\.?|sep\.?|oct\.?|nov\.?|dec\.?|"
+    r"revision|version|model|sku|batch|figure|table|page|step|no\.?|id|not|n't)\s*$", re.I,
+)
+_COUNT_UNITS = {"pc", "pcs", "piece", "pieces", "unit", "units", "item", "items"}
+
+
+def _phrase_words(text: str) -> tuple[str, ...]:
+    return tuple(term for word in content_tokens(text) for term in _terms(word))
+
+
+def _exact_text_sentences(content: str):
+    # Normalize line wraps in a same-length auxiliary string; cite the original
+    # bytes at the resulting offsets, including PDF line breaks.
+    searchable = re.sub(r"\n+(?=[a-z0-9(])", lambda match: " " * len(match.group()), content)
+    cursor = 0
+    for sentence in split_sentences(searchable):
+        start = searchable.find(sentence, cursor)
+        if start >= 0:
+            cursor = start + len(sentence)
+            yield start, cursor, content[start:cursor]
+
+
+def is_tabular_quantity_evidence(chunk) -> bool:
+    return (getattr(chunk, "element_type", None) in {"table", "table_row"}
+            or getattr(chunk, "evidence_kind", None) == "table_row")
+
+
+def assemble_text_quantity(question: str, chunks: Sequence, marks: int) -> SourceAnswer | None:
+    """Select an exact sentence for a direct prose quantity with explicit evidence."""
+    match = _DIRECT_TEXT_QUANTITY.fullmatch(question.strip().rstrip("?.!"))
+    if not match or re.search(r"\b(?:and|or|versus|difference|combined|together|more than|less than)\b|[;,?]",
+                              match["focus"], re.I):
+        return None
+    subject, *tail = _QUESTION_CONTEXT.split(match["focus"], maxsplit=1)
+    target = _phrase_words(subject)
+    if not target or len(target) > 6:
+        return None
+    qualifier = tail[0] if tail else ""
+    required = _terms(qualifier) | _terms(match["metric"] or "")
+    if re.search(r"\btotal\b", match["focus"], re.I) or re.search(r"\btotal\b", match["metric"] or "", re.I):
+        required.add("total")
+    required_values = {m["number"].replace("−", "-") for m in _TEXT_MEASUREMENT.finditer(qualifier)}
+    measure = match["kind"] == "much" or (match["metric"] or "").lower().endswith("amount")
+    evidence = {}
+    unlinked_value = False
+    for chunk in chunks[:64]:
+        content = str(chunk.content or "")
+        if (getattr(chunk, "element_type", None) in {"heading", "header", "footer"}
+                or is_tabular_quantity_evidence(chunk)
+                or ((quote := getattr(chunk, "knowledge_graph_quote", None)) and quote not in content)):
+            continue
+        excerpt = content[:8000]
+        truncated_end = len(excerpt.rstrip()) if len(content) > len(excerpt) else None
+        for start, end, sentence in _exact_text_sentences(excerpt):
+            sentence_terms = _terms(sentence)
+            if re.search(r"\btotal\b", sentence, re.I):
+                sentence_terms.add("total")
+            if end == truncated_end or not required <= sentence_terms or len(sentence.split()) > 80:
+                continue
+            measurements = list(_TEXT_MEASUREMENT.finditer(sentence))
+            if not required_values <= {m["number"].replace("−", "-") for m in measurements}:
+                continue
+            if measurements and set(target) <= sentence_terms:
+                unlinked_value = True
+            for value in measurements:
+                left = re.split(r"[;.!?]|\b(?:and|but|while|whereas)\b", sentence[:value.start()], flags=re.I)[-1]
+                unit = re.sub(r"[\s.]", "", (value["unit"] or "").casefold())
+                tail_text = sentence[value.end():].lstrip()
+                if value["unit"]:
+                    tail_text = re.sub(r"^of\s+", "", tail_text, flags=re.I)
+                right = tuple(word for token in re.findall(r"[\w-]+", tail_text)[:len(target)]
+                              for word in _terms(token)) if re.match(r"[A-Za-z]", tail_text) else ()
+                label = _TEXT_LABEL.search(left)
+                left_words = _phrase_words(left[:label.start()]) if label else ()
+                label_matches = any(left_words[i:i + len(target)] == target
+                                    for i in range(len(left_words) - len(target) + 1))
+                # The amount must sit next to the item, or follow its numeric
+                # predicate. A date or unrelated number in the same paragraph
+                # does not establish a quantity.
+                negated = re.search(r"\b(?:not|never|without)\b|n't\b", left[:label.start()] if label else left, re.I)
+                if (measure and not unit or not measure and unit and unit not in _COUNT_UNITS
+                        or _QUANTITY_DISTRACTOR.search(left) or negated
+                        or not (right == target or label_matches)):
+                    continue
+                if unit in _COUNT_UNITS:
+                    unit = ""
+                number = Decimal(value["number"].replace("−", "-").replace(",", ""))
+                evidence.setdefault((number, unit), (chunk, start, end, sentence))
+    if not evidence:
+        if not unlinked_value:
+            return None
+        return SourceAnswer(selection={"policy": "direct-text-quantity-v1", "answerStatus": "insufficient_text_quantity",
+                                       "textQuantityReason": "unlinked"},
+                            warnings=["The number in the retrieved passage is not explicitly tied to the requested quantity."])
+    if len(evidence) > 1:
+        return SourceAnswer(selection={"policy": "direct-text-quantity-v1", "answerStatus": "insufficient_text_quantity",
+                                       "textQuantityReason": "conflicting"},
+                            warnings=["The retrieved passages contain different matching quantities."])
+
+    chunk, start, end, sentence = next(iter(evidence.values()))
+    words = len(sentence.split())
+    block = EvidenceBlock(index=1, content=sentence, chunk_id=str(chunk.chunk_id),
+                          document_id=str(chunk.document_id), document_name=chunk.document_name, page=chunk.page,
+                          heading_path=getattr(chunk, "heading_path", None), section=getattr(chunk, "section", None))
+    unit = {"source": 1, "chunkId": block.chunk_id, "kind": "source_span", "start": start, "end": end,
+            "text": sentence, "depth": 0, "headingPath": list(block.heading_path or ()),
+            "chunkIndex": getattr(chunk, "chunk_index", None)}
+    return SourceAnswer(answer=f"{sentence} [1]", sources=[chunk], blocks=[block], selection={
+        "policy": "direct-text-quantity-v1", "answerStatus": "source_answer", "marks": marks, "units": [unit],
+        "wordCount": words, "answerWordTarget": words, "evidencePoolWordCount": words,
+        "evidencePoolStatus": "sufficient", "answerLengthStatus": "direct_fact", "offsetBasis": "stored_chunk_text",
+    })
 
 
 @dataclass(frozen=True)

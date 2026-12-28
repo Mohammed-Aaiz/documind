@@ -293,6 +293,12 @@ async def test_graph_retrieval_is_owner_scoped_and_capped_at_three_hops(
     assert all(item.evidence_quote in item.content for item in candidates)
     assert all(item.graph_path.startswith("Alpha ") for item in candidates)
 
+    generic = await retrieve_knowledge_graph_candidates(
+        db_session, str(owner.id), "How does Alpha connect to Gamma through Beta?",
+    )
+    assert {item.document_id for item in generic} == {str(doc.id) for doc, _chunks in docs}
+    assert all(not item.complete_chain for item in generic)
+
     # An unselected intermediate document must not bridge into a selected
     # downstream document, even when a foreign document is explicitly selected.
     scoped = await retrieve_knowledge_graph_candidates(
@@ -321,6 +327,82 @@ async def test_graph_retrieval_is_owner_scoped_and_capped_at_three_hops(
     await db_session.flush()
     assert await retrieve_knowledge_graph_candidates(
         db_session, str(owner.id), "How does Alpha connect?", max_hops=3
+    ) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("shared_chunk", [False, True])
+async def test_explicit_chain_requires_the_named_bridge_and_all_source_quotes(
+    db_session, create_test_user, monkeypatch, shared_chunk,
+):
+    owner = await create_test_user(email=f"kg-explicit-chain-{int(shared_chunk)}@example.com")
+    first = ExtractedRelation("C", "concept", "supports", "A", "concept", "C supports A.")
+    second = ExtractedRelation("C", "concept", "controls", "B", "concept", "C controls B.")
+    direct = ExtractedRelation("A", "concept", "bypasses", "B", "concept", "A bypasses B.")
+    distraction = ExtractedRelation("A", "concept", "touches", "D", "concept", "A touches D.")
+    between = "\nThe source distinguishes support from control.\n"
+    full_quote = first.evidence_quote + between + second.evidence_quote
+    source_texts = ["Introduction. " + full_quote + " Conclusion."] if shared_chunk else [
+        "Introduction. " + first.evidence_quote, second.evidence_quote + " Conclusion.",
+    ]
+    source_texts.extend([direct.evidence_quote, distraction.evidence_quote])
+
+    async def extract(_client, *, text, settings):
+        relations = [relation for relation in (first, second, direct, distraction)
+                     if relation.evidence_quote in text]
+        return relations, "groq:test-model"
+
+    monkeypatch.setattr(kg_extraction, "_extract_chunk_relations", extract)
+    monkeypatch.setattr(kg_extraction, "get_settings", lambda: SimpleNamespace(
+        groq_model="test-model", groq_context_tokens=8192,
+    ))
+    docs = []
+    chunks = []
+    for index, content in enumerate(source_texts):
+        doc, rows = await create_document_with_chunks(
+            db_session, owner.id, name=f"explicit-chain-{index}.pdf",
+            chunks=[{"content": content, "page": index + 1}],
+        )
+        docs.append(doc)
+        chunks.extend(rows)
+        assert await kg_extraction.replace_document_knowledge_graph(
+            db_session, user_id=owner.id, document_id=doc.id, chunks=rows,
+        ) == "ready"
+
+    question = "How does A connect to B through C?"
+    owner_id = str(owner.id)
+    scope = [str(doc.id) for doc in docs]
+    candidates = await retrieve_knowledge_graph_candidates(
+        db_session, owner_id, question, document_ids=scope, require_complete_path=True,
+    )
+    expected_chunks = chunks[:1 if shared_chunk else 2]
+    assert [candidate.chunk_id for candidate in candidates] == [str(chunk.id) for chunk in expected_chunks]
+    assert [candidate.page for candidate in candidates] == [chunk.page for chunk in expected_chunks]
+    assert [candidate.evidence_quote for candidate in candidates] == (
+        [full_quote] if shared_chunk else [first.evidence_quote, second.evidence_quote]
+    )
+    assert all(candidate.complete_chain for candidate in candidates)
+    assert {candidate.graph_path for candidate in candidates} == {"A \u2190 supports C controls B"}
+    assert all(candidate.evidence_quote in candidate.content for candidate in candidates)
+    assert await retrieve_knowledge_graph_candidates(
+        db_session, owner_id, question, document_ids=scope[1:], require_complete_path=True,
+    ) == []
+    assert await retrieve_knowledge_graph_candidates(
+        db_session, owner_id, question, document_ids=scope, max_hops=1, require_complete_path=True,
+    ) == []
+    if not shared_chunk:
+        assert await retrieve_knowledge_graph_candidates(
+            db_session, owner_id, question, document_ids=scope, max_candidates=1, require_complete_path=True,
+        ) == []
+
+    edge = await db_session.scalar(select(KnowledgeGraphRelation).where(
+        KnowledgeGraphRelation.document_id == docs[0].id,
+        KnowledgeGraphRelation.evidence_quote == first.evidence_quote,
+    ))
+    edge.evidence_quote = "Unsupported source quote."
+    await db_session.flush()
+    assert await retrieve_knowledge_graph_candidates(
+        db_session, owner_id, question, document_ids=scope, require_complete_path=True,
     ) == []
 
 

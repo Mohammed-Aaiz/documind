@@ -17,7 +17,11 @@ from documents.models import Document, DocumentPageExtraction
 from generation.provider_prompt import asks_for_diagram
 from generation.verification import content_tokens
 
-_SPATIAL = re.compile(r"\b(?:above|below|left|right|beside|column|columns|layout|chart|charts|figure|diagram|table|tables|caption)\b", re.I)
+_SPATIAL = re.compile(
+    r"\b(?:above|below|left|right|beside|columns?|layout|charts?|figures?|diagrams?|tables?|captions?|"
+    r"(?:scatter\s*)?plots?|histograms?|axes|[xy][\s-]?axis|axis|legends?|(?:line|bar)\s+graphs?)\b",
+    re.I,
+)
 
 
 def is_spatial_query(question: str) -> bool:
@@ -119,12 +123,24 @@ async def enrich_spatial_sources(db, user_id: str, question: str, chunks: Sequen
                for row in result.scalars().all() if isinstance(row.spatial_layout, dict)}
     enriched = []
     for chunk in chunks:
+        layout = layouts.get((str(chunk.document_id), chunk.page))
         if getattr(chunk, "evidence_kind", "") == "visual_patch":
             # The retrieved crop already carries the exact region used to
-            # compute its image vector. Never replace it with a nearby box.
-            enriched.append(chunk)
+            # compute its image vector. Add reading metadata only from the
+            # same observed region on the same source page.
+            observed = {str(region["id"]): region for region in ((layout or {}).get("regions") or [])[:2000]
+                        if isinstance(region, dict) and region.get("id") is not None}
+            regions = getattr(chunk, "spatial_regions", None) or []
+            if observed and regions:
+                regions = [
+                    {**region, **{key: source[key] for key in ("reading_order", "column") if key in source}}
+                    if (source := observed.get(str(region.get("id")))) else region
+                    for region in regions
+                ]
+                enriched.append(replace(chunk, spatial_regions=regions))
+            else:
+                enriched.append(chunk)
             continue
-        layout = layouts.get((str(chunk.document_id), chunk.page))
         regions = select_spatial_regions(layout, question, chunk.content) if layout else []
         # Keep observed geometry separate from the source's extracted text.
         # The generation prompt serializes spatial_regions independently; adding
